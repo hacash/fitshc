@@ -27,4 +27,5 @@ rustc-ice-*.txt
 /dist/
 
 *.md
-!READMD.md
+!/README.md
+!/compiler/README.md

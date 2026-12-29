@@ -99,8 +99,8 @@ upgrading from the old instruction format.
 ## Selecting another HVM network in Rust
 
 The CLI keeps its mainnet host preset. Changing the address policy alone does
-not select a different host ABI. See the [two-chain example](../tools/derived/hvm/src/lib.rs)
-and its [execution bindings](../tools/derived/hvm/src/live.rs).
+not select a different host ABI. See the [two-chain example](../fullnodetest/tools/derived/hvm/src/lib.rs)
+and its [execution bindings](../fullnodetest/tools/derived/hvm/src/live.rs).
 
 1. Publish a static `vmwire::catalog::HostInterface` with a chain ID, revision,
    call numbers, names, input encoding and result types. Pin the expected

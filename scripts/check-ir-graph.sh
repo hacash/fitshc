@@ -33,7 +33,8 @@ check_graph vmwire 'base action-derive' 'hvm|hvm-api|hvm-codegen|rv64|protocol|e
 check_graph hvm-codegen vmwire "$execution|fitsh-view|fitsh-compiler" "$@"
 check_graph fitsh-view vmwire "$execution|hvm-codegen|fitsh-compiler" "$@"
 check_graph fitsh-compiler 'vmwire fitsh-view hvm-codegen' "$execution" "$@"
-check_graph hvm vmwire 'hvm-codegen|rv64|fitsh-view|fitsh-compiler|fitshc' --no-default-features "$@"
+# Parameter-only HVM excludes the wire and runtime crates, as in mainnet-exec-params.
+check_graph hvm 'hvm-address' 'vmwire|hvm-exec|hvm-codegen|rv64|fitsh-view|fitsh-compiler|fitshc' --no-default-features "$@"
 check_graph hvm 'vmwire hvm-codegen rv64' 'fitsh-view|fitsh-compiler|fitshc' --features hvm/execute "$@"
 check_graph devchain 'protocol vmwire' 'fitsh-compiler|fitsh-view|fitshc|fullnode|mainnet|hacash-params|mainnet-tx|mainnet-exec-params' "$@"
 check_graph devchain 'hvm engine chain' 'fitsh-compiler|fitsh-view|fitshc|fullnode|mainnet|hacash-params|mainnet-tx|mainnet-exec-params' --features devchain/execute "$@"

@@ -1,4 +1,4 @@
-#![cfg_attr(not(doctest), doc = include_str!("../README.md"))]
+//! FitSH contract compilation, syntax analysis and IR lowering.
 #![forbid(unsafe_code)]
 
 macro_rules! fail {

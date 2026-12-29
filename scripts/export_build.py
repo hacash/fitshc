@@ -77,7 +77,6 @@ def export(destination):
         shutil.copytree(source / "src", target / "src")
         (target / "Cargo.toml").write_text(manifest(member))
     shutil.copytree(ROOT / "fitshc/shared", destination / "fitshc/shared")
-    shutil.copy2(ROOT / "fitshc/compiler/README.md", destination / "fitshc/compiler")
     (destination / "Cargo.toml").write_text(table("workspace", {
         "resolver": "2", "members": MEMBERS, "default-members": ["fitshc"]}))
     # Cargo prunes unused entries while retaining the repository's pinned versions.
