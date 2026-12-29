@@ -1,0 +1,21 @@
+[package]
+name = "fitsh-compiler"
+version.workspace = true
+edition = "2024"
+
+[features]
+# The SDK imports fitsh-view directly.
+default = ["compiler"]
+syntax = []
+compiler = ["syntax", "vmwire/hash-kernels"]
+deploy-action = ["compiler", "vmwire/actions"]
+
+[dependencies]
+chain-policy = { path = "../../protocol/policy" }
+hvm-address = { path = "../../hvm/address" }
+fitsh-view = { path = "../view" }
+hvm-codegen = { path = "../../hvm/codegen", default-features = false }
+sys = { package = "hacash-sys", path = "../../base/sys" }
+field = { default-features = false, path = "../../protocol/field" }
+vmwire = { path = "../../hvm/wire", default-features = false, features = ["program"] }
+hex = "0.4"

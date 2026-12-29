@@ -1,0 +1,63 @@
+[package]
+name = "fitshc"
+version = "1.0.0"
+edition = "2024"
+
+[workspace]
+resolver = "2"
+members = ["compiler", "devchain", "view"]
+default-members = ["."]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+
+[features]
+default = ["execute"]
+close-rv64-aot = ["hvm?/close-rv64-aot", "rv64?/close-rv64-aot"]
+# Preserve the historical full toolchain switch for existing clients.
+execute = ["cli"]
+cli = ["offline-cli", "online-quote"]
+offline-cli = ["simulation", "deploy"]
+build = [
+    "dep:fitsh-compiler", "dep:sys", "vmwire/program",
+    "dep:field", "dep:tempfile", "dep:hex", "dep:serde", "dep:serde_json", "dep:toml",
+]
+online-quote = ["deploy", "dep:ureq"]
+deploy = [
+    "dep:mainnet-tx", "dep:hex", "dep:field", "dep:protocol", "dep:base",
+    "vmwire/actions", "dep:serde_json",
+]
+simulation = [
+    "build", "dep:accounts", "dep:base", "dep:protocol", "vmwire/actions",
+    "dep:devchain", "dep:hvm", "dep:hacash-params", "dep:mainnet-exec-params", "dep:rv64",
+]
+
+[dependencies]
+chain-policy = { path = "../protocol/policy" }
+hvm-address = { path = "../hvm/address" }
+mainnet-tx = { path = "../mainnet/tx", optional = true }
+tempfile = { version = "3", optional = true }
+fitsh-compiler = { path = "compiler", optional = true }
+accounts = { package = "sys", path = "../protocol/sys", optional = true }
+sys = { optional = true, package = "hacash-sys", path = "../base/sys" }
+field = { default-features = false, path = "../protocol/field", optional = true }
+base = { path = "../protocol/base", optional = true }
+protocol = { path = "../protocol/protocol", optional = true }
+devchain = { path = "devchain", default-features = false, features = ["execute", "mainnet"], optional = true }
+
+hvm = { path = "../hvm", features = ["execute"], optional = true }
+rv64 = { path = "../hvm/rv64", optional = true }
+vmwire = { path = "../hvm/wire", default-features = false, optional = true }
+mainnet-exec-params = { path = "../mainnet/exec-params", optional = true }
+hacash-params = { path = "../mainnet/params", optional = true }
+hex = { version = "0.4", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+toml = { version = "0.8", optional = true }
+ureq = { version = "3", default-features = false, optional = true }
+
+[[bin]]
+name = "fitshc"
+path = "src/bin/fitshc.rs"
+required-features = ["build"]

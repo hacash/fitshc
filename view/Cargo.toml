@@ -1,0 +1,11 @@
+[package]
+name = "fitsh-view"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+chain-policy = { path = "../../protocol/policy" }
+sys = { package = "hacash-sys", path = "../../base/sys" }
+field = { default-features = false, path = "../../protocol/field" }
+vmwire = { path = "../../hvm/wire", default-features = false, features = ["program"] }
+hex = "0.4"

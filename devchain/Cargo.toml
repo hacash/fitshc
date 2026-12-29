@@ -1,0 +1,28 @@
+[package]
+name = "devchain"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["mainnet"]
+mainnet = ["protocol/mainnet"]
+# HVM execution through the configured chain, engine and VM bridge.
+# Forwarded to chain + protocol so one flag turns the dev chain on.
+execute = ["dep:chain", "chain/execute", "engine/execute", "protocol/execute", "dep:hvm", "dep:hex"]
+
+[dependencies]
+chain-policy = { path = "../../protocol/policy" }
+hvm-address = { path = "../../hvm/address" }
+hvm = { path = "../../hvm", optional = true, features = ["builtin"] }
+hex = { version = "0.4", optional = true }
+vmwire = { path = "../../hvm/wire", default-features = false, features = ["program", "actions"] }
+sys = { path = "../../protocol/sys" }
+field = { path = "../../protocol/field" }
+base = { path = "../../protocol/base" }
+protocol = { path = "../../protocol/protocol", default-features = false }
+chain = { path = "../../kit/chain", optional = true }
+engine = { path = "../../kit/engine" }
+
+[[example]]
+name = "devchain"
+required-features = ["mainnet"]
