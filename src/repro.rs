@@ -488,3 +488,10 @@ fn func_label(name: Option<&str>, sign: [u8; 4]) -> String {
         ),
     }
 }
+
+/// Keep artifact and inspection output stable when another Cargo workspace
+/// member enables serde_json's `preserve_order` feature.
+pub fn pretty_json(mut doc: serde_json::Value) -> serde_json::Result<String> {
+    doc.sort_all_objects();
+    serde_json::to_string_pretty(&doc)
+}

@@ -1601,7 +1601,7 @@ fn apply_const_override(
     over: &super::state::ConstOverride,
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<Box<crate::FitIR>> {
-    let node = super::burn::const_override_to_node(over)
+    let node = super::burn::const_override_to_node(over, policy)
         .map_err(|e| sys::Error::fault(format!("const override: {e}")))?;
     if let Some(ty) = explicit_ty {
         return crate::lang::cast_const_node_same_cluster(node, ty, policy);

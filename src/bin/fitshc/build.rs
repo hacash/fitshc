@@ -688,7 +688,7 @@ fn ship_lockscript_unit(
         &format!("{unit_name}.lockscript"),
         bytes.clone(),
     );
-    let manifest_bytes = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+    let manifest_bytes = fitshc::repro::pretty_json(manifest).unwrap_or_default();
     txn.stage(
         &flavor_dir,
         &format!("{unit_name}.lockscript.json"),
@@ -858,7 +858,7 @@ fn ship_contract_unit(
     txn.stage(
         flavor_dir,
         &format!("{unit_name}.contractmap.json"),
-        serde_json::to_string_pretty(&map)
+        fitshc::repro::pretty_json(map)
             .unwrap_or_default()
             .into_bytes(),
     );
@@ -1049,7 +1049,7 @@ fn write_build_json_staged(
     txn.stage(
         dir,
         &format!("{unit}.build.json"),
-        serde_json::to_string_pretty(&doc)
+        fitshc::repro::pretty_json(doc)
             .unwrap_or_default()
             .into_bytes(),
     );

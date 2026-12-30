@@ -532,6 +532,8 @@ pub fn check_value_binding(
             slot.name
         )));
     };
+    validate_override_address(value, policy)
+        .map_err(|e| BurnRejection::compat(format!("const '{}': {}", slot.name, e.msg)))?;
     let value = const_override_value(value);
     // Same cluster + declared width — the exact law source literals and
     // overrides already obey (compiler/src/lang/const_literal.rs).
@@ -556,12 +558,31 @@ pub(crate) fn check_addr_binding(
 // New encodings (plan task 3: encode each constant once)
 // ---------------------------------------------------------------------------
 
+// Programmatic overrides can contain raw addresses that never went through
+// the literal parser. Check them before push_addr lowers them to a cast,
+// since a failed cast is indistinguishable from a nonliteral in IR recovery.
+fn validate_override_address(over: &ConstOverride, policy: &chain_policy::ChainPolicy) -> Rerr {
+    if let ConstOverride::Address(addr) = over
+        && !addr.is_supported_by(policy.admission())
+    {
+        return Err(sys::Error::fault(format!(
+            "unsupported address version {}",
+            addr.version()
+        )));
+    }
+    Ok(())
+}
+
 /// THE one override-node construction (fsr/c9d review P10a): both the
 /// template/recompile pass (`parse_top.rs::apply_const_override`) and the
 /// burn's region re-encode ([`encode_const_region`]) build the node HERE, so
 /// the differential law's "byte identity with a full recompile" holds by
 /// construction instead of by two hand-kept copies staying in lockstep.
-pub(super) fn const_override_to_node(over: &ConstOverride) -> Ret<Box<FitIR>> {
+pub(super) fn const_override_to_node(
+    over: &ConstOverride,
+    policy: &chain_policy::ChainPolicy,
+) -> Ret<Box<FitIR>> {
+    validate_override_address(over, policy)?;
     Ok(match over {
         ConstOverride::Bool(b) => push_inst(if *b {
             Bytecode::PTRUE
@@ -584,7 +605,7 @@ pub fn encode_const_region(
     declared_ty: ValueTy,
     policy: &chain_policy::ChainPolicy,
 ) -> Result<Vec<u8>, BurnRejection> {
-    let node = const_override_to_node(over)
+    let node = const_override_to_node(over, policy)
         .map_err(|e| BurnRejection::compat(format!("const '{name}': {}", e.msg)))?;
     let node = cast_const_node_same_cluster(node, declared_ty, policy)
         .map_err(|e| BurnRejection::compat(format!("const '{name}': {}", e.msg)))?;

@@ -650,7 +650,7 @@ fn render_fn_json(
     if show_map {
         obj.insert("pc_map".into(), json!(pc_map(&insp.runtime)?));
     }
-    Ok(serde_json::to_string_pretty(&Value::Object(obj)).unwrap())
+    Ok(crate::repro::pretty_json(Value::Object(obj)).unwrap())
 }
 
 /// `fitshc fn <file> --all [--json]`: the size table of every function,
@@ -804,7 +804,7 @@ fn fn_all(
             "contract": contract_name,
             "functions": rows.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        println!("{}", crate::repro::pretty_json(doc).unwrap());
     } else {
         println!("contract {contract_name} — {file}");
         println!(

@@ -144,7 +144,7 @@ pub(super) fn cmd_burn(args: &[String], policy: &chain_policy::ChainPolicy) -> R
     // fsr/c9d review D4: the record rides the instance — the provenance face
     // persists as `<unit>@<instance>.burn.json` next to the artifact (the
     // stdout print stays for humans; build.json stays build-only).
-    let record_bytes = serde_json::to_string_pretty(&record.to_json())
+    let record_bytes = fitshc::repro::pretty_json(record.to_json())
         .unwrap_or_default()
         .into_bytes();
     let mut txn = fitshc::publish::Publish::new();
@@ -222,7 +222,7 @@ struct LaneOutcome {
 fn script_manifest(script: &fitshc::vm::fitshc::CompiledLockscript) -> (String, Vec<u8>) {
     (
         script.address.to_readable(),
-        serde_json::to_string_pretty(&fitshc::lockscript::lockscript_manifest_json(script))
+        fitshc::repro::pretty_json(fitshc::lockscript::lockscript_manifest_json(script))
             .unwrap_or_default()
             .into_bytes(),
     )

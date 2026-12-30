@@ -275,7 +275,7 @@ fn show_source(
                         .collect::<Vec<_>>(),
                     "rendered": out,
                 });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+                println!("{}", crate::repro::pretty_json(doc).unwrap());
             } else {
                 print!("{out}");
             }
@@ -341,7 +341,7 @@ fn show_tokens(source: &str, json: bool, policy: &chain_policy::ChainPolicy) -> 
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&arr).unwrap());
+        println!("{}", crate::repro::pretty_json(Value::Array(arr)).unwrap());
     } else {
         println!("   #  line:col  kind      text");
         for l in lines {
@@ -423,7 +423,7 @@ fn show_blob(
             "view": view,
             "rendered": rendered,
         });
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        println!("{}", crate::repro::pretty_json(doc).unwrap());
     } else {
         println!("{file}: {label}, {} bytes", bytes.len());
         println!("{rendered}");
@@ -560,7 +560,7 @@ fn show_container(
             })).collect::<Vec<_>>(),
             "rendered": rendered,
         });
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        println!("{}", crate::repro::pretty_json(doc).unwrap());
     } else {
         println!("{rendered}");
     }
@@ -756,7 +756,7 @@ fn show_elf(path: &Path, file: &str, view: &str, json: bool, offsets: bool) -> R
             "sha256": hex::encode(crate::vm::calc::sha256_bytes(&bytes)),
             "rendered": rendered,
         });
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        println!("{}", crate::repro::pretty_json(doc).unwrap());
     } else {
         println!("{rendered}");
     }
@@ -905,7 +905,7 @@ fn show_code(
                         "slots": e.slots,
                     })).collect::<Vec<_>>(),
                 });
-                println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+                println!("{}", crate::repro::pretty_json(doc).unwrap());
                 return Ok(());
             }
             println!("{file}: {} functions", pick.len());
@@ -961,7 +961,7 @@ fn show_code(
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "file": file, "funcs": rows })).unwrap()
+                    crate::repro::pretty_json(json!({ "file": file, "funcs": rows })).unwrap()
                 );
             } else {
                 println!("{file}: source map");
@@ -1070,7 +1070,7 @@ fn show_code_abi(
             "consts": consts.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
             "functions": funcs,
         });
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+        println!("{}", crate::repro::pretty_json(doc).unwrap());
         return Ok(());
     }
     let cname = cmap
