@@ -15,6 +15,12 @@ fitshc() { command fitshc --address-policy 35:0:1:5 "$@"; }
 Compile FitSH contracts and lockscripts, run tests on a local development
 chain, inspect artifacts and prepare unsigned transaction packages.
 
+### Returning a recoverable rejection
+
+The standalone statement `revert` compiles to `return true`. It returns from the current function. An ordinary caller receives the boolean as data. At a MainCall, Payable, Permit or P2SH entry, an enclosing AST may catch that result. For example, `if expired { revert } return 0` lets the AST try another branch when the offer has expired.
+
+Integer `return 1` and other nonzero integers now fault. Rejected Construct, Change, Append and Deferred results always fault. Existing success values are unchanged. Escape an identifier named `revert` with backticks.
+
 - [Tutorial](TUTORIAL.md) walks through a project from the first build to a local test.
 - [CLI reference](CLI.md) documents project configuration, commands, kernel
   resolution, verification and caching.

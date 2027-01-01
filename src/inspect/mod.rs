@@ -1,7 +1,7 @@
 //! inspection tools: `fitshc fn` / `fitshc show` / `fitshc fmt`.
 //!
 //! `fn` compiles exactly one function of a contract (`crate::vm::fitshc::
-//! compile_only_fn_at`): every other declaration only registers its
+//! inspect_only_fn_at`): every other declaration only registers its
 //! signature, so a contract with errors elsewhere can still be inspected
 //! function by function. Nothing is written, no rust toolchain is invoked.
 //!
@@ -33,8 +33,15 @@ pub use show::cmd_show;
 use crate::vm::fitshc::FuncDecl;
 
 // =====================================================================
-// shared: single-function inspection through compile_only_fn_at
+// shared: single-function inspection through inspect_only_fn_at
 // =====================================================================
+
+#[derive(Clone, Copy, Default)]
+struct TextViews {
+    lang: bool,
+    source_body: bool,
+    tab: bool,
+}
 
 /// Everything `fitshc fn` can report about one compiled function.
 struct FnInspect {
@@ -52,7 +59,10 @@ struct FnInspect {
     ircodes: Option<Vec<u8>>,
     /// Runtime bytecode (converted for ircode functions).
     runtime: Vec<u8>,
-    smap: Option<crate::vm::SourceMap>,
+    /// Standalone decompilation of the stored IRCode.
+    lang: Option<String>,
+    /// Canonical FitSH for reuse under the original signature.
+    source_body: Option<String>,
 }
 
 /// Why a function could not be inspected.

@@ -460,7 +460,7 @@ impl<'a> Lower<'a> {
     pub(crate) fn emit_list_bounds_guards_arena(
         &mut self,
         idx_reg: u8,
-        s: usize,
+        cell: i32,
         fits32: bool,
     ) -> Ret<()> {
         let sc1 = self.asm.sc1;
@@ -470,7 +470,6 @@ impl<'a> Lower<'a> {
             self.asm.bgeu(idx_reg, sc1, l72);
         }
         let l85 = self.nil_thunk(85);
-        let cell = self.slot_offset(s as u8);
         self.asm.ld(sc1, S0, cell);
         self.asm.ld(sc1, sc1, 0);
         self.asm.bgeu(idx_reg, sc1, l85);
@@ -485,11 +484,11 @@ impl<'a> Lower<'a> {
         dst: u8,
         dst_hi: Option<u8>,
         idx_reg: u8,
-        s: usize,
+        cell: i32,
     ) -> Ret<()> {
         let sc1 = self.asm.sc1;
         let sc2 = self.asm.sc2;
-        self.asm.ld(sc2, S0, self.slot_offset(s as u8)); // the descriptor
+        self.asm.ld(sc2, S0, cell); // the descriptor
         self.ctr_elem_addr(sc1, sc2, idx_reg, self.a0);
         self.ctr_load_elem(dst, dst_hi, sc1);
         Ok(())
@@ -680,5 +679,93 @@ impl<'a> Lower<'a> {
         self.pop_vreg();
         self.pop_vreg();
         self.pop_vreg();
+    }
+}
+
+impl Lower<'_> {
+    /// HVM evaluates the receiver GET before the key and value. When one
+    /// of them can rebind the slot, retain the old object pointer. Siblings
+    /// share a cell. Nested calls need distinct cells until their operands
+    /// have finished. The normal frame budget still applies.
+    pub(crate) fn plan_receiver_cells(
+        &mut self,
+        nodes: &[Box<FitIR>],
+        policy: &chain_policy::ChainPolicy,
+    ) {
+        if !self
+            .slot
+            .iter()
+            .any(|s| is_map_slot(*s) || matches!(s, SlotTy::Bytes))
+            && !self
+                .lists
+                .kind
+                .iter()
+                .any(|k| matches!(k, ListKind::Arena { .. }))
+        {
+            return;
+        }
+        fn visit(lw: &mut Lower<'_>, node: &FitIR, policy: &chain_policy::ChainPolicy) -> usize {
+            use Bytecode::*;
+            let node = shape_view(node);
+            let end = node
+                .inputs()
+                .into_iter()
+                .map(|child| visit(lw, child, policy))
+                .max()
+                .unwrap_or(lw.frame_bytes);
+            let (recv, key, value) = if let Some(n) = node.as_double()
+                && matches!(n.inst, ITEMGET | HASKEY | APPEND | REMOVE)
+            {
+                (&*n.subx, &*n.suby, None)
+            } else if let Some(n) = node.as_triple()
+                && matches!(n.inst, ITEMSET | INSERT | BUFSET)
+            {
+                (&*n.subx, &*n.suby, Some(&*n.subz))
+            } else if let Some((recv, key, value)) = field_write_stmt_parts(node) {
+                (recv, key, Some(value))
+            } else if let Some((recv, key, value, _)) = value_field_write_stmt_parts(node) {
+                (recv, key, Some(value))
+            } else {
+                return end;
+            };
+            let Some(s) = slot_get_index(recv, policy).map(usize::from) else {
+                return end;
+            };
+            let bytes = matches!(lw.slot.get(s), Some(SlotTy::Bytes));
+            let container = lw.slot.get(s).is_some_and(|t| is_map_slot(*t))
+                || matches!(lw.lists.kind.get(s), Some(ListKind::Arena { .. }));
+            if !(bytes || container)
+                || !(expression_writes(key, s, policy)
+                    || value.is_some_and(|v| expression_writes(v, s, policy)))
+            {
+                return end;
+            }
+            // A bytes descriptor is two words plus a possible Nil flag.
+            // Spill across the operands so a nested buf_set can use the
+            // same seven registers. A full frame keeps the register path.
+            let size = if bytes {
+                16 + 8 * usize::from(lw.tracked.get(s).copied().unwrap_or(false))
+            } else {
+                8
+            };
+            if bytes && (end + size).next_multiple_of(16) > 2040 {
+                return end;
+            }
+            lw.receiver_cells.insert(node_addr(key), end as i32);
+            end + size
+        }
+        if let Some(end) = nodes.iter().map(|n| visit(self, n, policy)).max() {
+            self.frame_bytes = end.next_multiple_of(16);
+        }
+    }
+
+    pub(crate) fn capture_receiver(&mut self, s: usize, key: &FitIR) -> i32 {
+        let cell = self.slot_offset(s as u8);
+        let Some(&saved) = self.receiver_cells.get(&node_addr(key)) else {
+            return cell;
+        };
+        self.asm.ld(self.asm.sc1, S0, cell);
+        self.asm.sd(self.asm.sc1, S0, saved);
+        saved
     }
 }

@@ -1,5 +1,40 @@
 use super::*;
 
+/// Match only a complete, single stack instruction from typed lowering.
+/// Extra bytes, including additional valid instructions, prevent the fold.
+pub(super) fn stack_op(node: &FitIR) -> Option<Bytecode> {
+    if let Some(leaf) = node.as_leaf() {
+        return (leaf.inst.ir_form() == vmwire::rt::bytecode::IrForm::RawOnly).then_some(leaf.inst);
+    }
+    let [code] = *node.as_bytecodes()?.codes.as_slice() else {
+        return None;
+    };
+    Bytecode::try_from_u8(code)
+        .ok()
+        .filter(|op| op.metadata().param == 0)
+}
+
+fn stack_param(node: &FitIR, op: Bytecode) -> Option<u8> {
+    if let Some(p) = node.as_param1() {
+        return (p.inst == op && op.ir_form() == vmwire::rt::bytecode::IrForm::RawOnly)
+            .then_some(p.para);
+    }
+    let [code, value] = *node.as_bytecodes()?.codes.as_slice() else {
+        return None;
+    };
+    (code == op as u8).then_some(value)
+}
+
+fn stack_run(subs: &[Box<FitIR>], start: usize, ops: &[Bytecode]) -> bool {
+    subs.get(start..)
+        .and_then(|tail| tail.get(..ops.len()))
+        .is_some_and(|run| {
+            run.iter()
+                .zip(ops)
+                .all(|(node, &op)| stack_op(node) == Some(op))
+        })
+}
+
 /// the list side of a `FramePlan` — `kind` is index-aligned with
 /// slots; `lits` carries the compile-time element values of `Rodata`
 /// tables (empty for the other kinds; T19: one full u128 per element, the
@@ -19,30 +54,60 @@ pub(crate) struct ListPlanData {
     pub(crate) bytes_elem: Vec<bool>,
 }
 
-/// Every child of `node` in evaluation order.
+/// Traverse one representation per node. The backend still uses the
+/// expanded sequence for layout and guard operations. Including the FitIR
+/// inputs as well would count their reads and writes twice.
 pub(crate) fn children(node: &FitIR) -> Vec<&FitIR> {
-    match node {
-        FitIR::Ext(ext) => ext.children(),
-        _ => node.children(),
+    match node.expanded() {
+        Some(inner) => vec![inner],
+        None => node.inputs(),
     }
 }
 
-/// Inspect a typed wrapper's lowered operation. Preserve the wrapper's own
-/// hasretval() when determining its stack effect. For example, a decode guard
-/// has a statement-shaped body that nevertheless keeps one value.
+/// Inspect the concrete operation. A conversion can keep a checked value
+/// even when its last instruction is an assertion, so the caller must use
+/// the original node's return_value() for the result contract.
 pub(crate) fn shape_view(node: &FitIR) -> &FitIR {
-    if let Some(w) = node.as_typed() {
-        return shape_view(&*w.node);
-    }
-    // A named-constant reference delegates its whole shape to the
-    // const's push+cast chain (byte-transparent marker).
-    if let Some(cr) = node.as_const_ref() {
-        return shape_view(&*cr.node);
-    }
-    if let Some(f) = node.as_field_read() {
-        return shape_view(&*f.read);
+    if let Some(inner) = node.expanded() {
+        return shape_view(inner);
     }
     node
+}
+
+/// The planner admits PUTX only when its index is known. Include raw PUT
+/// tails inside recognized assignments, which have no tree-form operand.
+pub(crate) fn expression_store(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Option<usize> {
+    use Bytecode::*;
+    match Bytecode::try_from_u8(node.bytecode()).ok()? {
+        PUT => node.as_param1_single().map(|n| n.para as usize),
+        PUTX => node
+            .as_double()
+            .and_then(|n| local_x_slot_index(&n.subx, "PUTX", policy).ok())
+            .map(usize::from),
+        XOP => compact_local_update(node).map(|(_, slot, _)| slot as usize),
+        IRLIST => local_compound_assign_parts(node)
+            .map(|(_, slot, _)| slot as usize)
+            .or_else(|| value_field_write_stmt_parts(node).map(|(_, _, _, slot)| slot as usize))
+            .or_else(|| {
+                value_field_compound_stmt_parts(node).map(|(_, _, _, slot, _, _)| slot as usize)
+            }),
+        _ => None,
+    }
+}
+
+/// Preserve the HVM GET before a later operand can overwrite its slot.
+/// Inspect expanded operations and both branches, including temporary slots.
+pub(crate) fn expression_writes(
+    node: &FitIR,
+    slot: usize,
+    policy: &chain_policy::ChainPolicy,
+) -> bool {
+    let node = shape_view(node);
+    expression_store(node, policy) == Some(slot)
+        || node
+            .inputs()
+            .into_iter()
+            .any(|n| expression_writes(n, slot, policy))
 }
 
 /// Pre-pass result: slot types + whether each slot must be zero-initialized
@@ -81,7 +146,7 @@ pub(crate) struct FramePlan {
 /* ------------------------------------------------------------------ */
 
 /// The source shape of a list-creating `PUT`: `[]`/`new_list()` (a bare
-/// NEWLIST leaf) or `[e0..eN-1]` (the `[elements…, count, PACKLIST]` IRLIST
+/// NEWLIST leaf) or `[e0..eN-1]` (the `[elements…, count, PACKLIST]` IRLISTR
 /// wrapper built by `context.rs build_list_node`). Returns the element
 /// array + count for the PACKLIST form.
 pub(crate) enum ListCreate<'a> {
@@ -93,18 +158,10 @@ pub(crate) fn list_create_src<'a>(
     node: &'a FitIR,
     policy: &chain_policy::ChainPolicy,
 ) -> Option<ListCreate<'a>> {
-    if let Some(w) = node.as_wrap_one() {
-        return list_create_src(&*w.node, policy);
-    }
-    // A struct creation is IRNodeTyped(IRList[elems…, N, PACKLIST])
-    // — the wrapper view exposes the creation shape (the PUT arm routes a
-    // `var q = ref S { .. }` binding through the same PackList path as a
-    // plain list literal).
-    if let Some(n) = node.as_typed() {
-        return list_create_src(&*n.node, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return list_create_src(&*f.read, policy);
+    // A reference struct expands to the same PACKLIST form as a list
+    // literal. Both use the same storage plan for a PUT binding.
+    if let Some(inner) = node.expanded() {
+        return list_create_src(inner, policy);
     }
     let op = Bytecode::try_from_u8(node.bytecode()).ok()?;
     match op {
@@ -112,7 +169,7 @@ pub(crate) fn list_create_src<'a>(
             node.as_leaf()?;
             Some(ListCreate::NewList)
         }
-        Bytecode::IRLIST => {
+        Bytecode::IRLISTR => {
             let arr = node.as_array()?;
             // [..., count_literal, PACKLIST]: the wrapper must have ≥2 subs,
             // the last is the PACKLIST marker leaf, the second-to-last the
@@ -172,18 +229,13 @@ pub(crate) fn packcat_fold_parts(
         return None;
     }
     for j in 1..subs.len().saturating_sub(1) {
-        // non-leaf subs (every element is one) just fail this position —
-        // the scan continues, it does NOT abort the function
-        let Some(pack) = subs[j].as_leaf() else {
-            continue;
-        };
-        if pack.inst != Bytecode::PACKLIST {
+        // VmIR encodes a non-tail PACKLIST as a single raw opcode.
+        if !matches!(&*subs[j], FitIR::PACKLIST(_))
+            && stack_op(&subs[j]) != Some(Bytecode::PACKLIST)
+        {
             continue;
         }
-        let Some(cat) = subs[j + 1].as_leaf() else {
-            continue;
-        };
-        if cat.inst != Bytecode::ITEMCAT {
+        if stack_op(&subs[j + 1]) != Some(Bytecode::ITEMCAT) {
             continue;
         }
         let cnt = &*subs[j - 1];
@@ -218,15 +270,19 @@ pub(crate) fn packcat_fold_parts(
 fn assembly_stack_effect(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Option<i64> {
     use Bytecode::*;
     let node = fuse_unwrap(node);
-    if node.as_empty().is_some() {
-        return Some(0);
+    if let Some(op) = stack_op(node) {
+        use vmwire::rt::bytecode::StackEffect;
+        return match op.stack_effect() {
+            StackEffect::Fixed { input, output } => Some(i64::from(output) - i64::from(input)),
+            _ => None,
+        };
     }
     // A fold-shaped construction array nets +1 (the folded
     // bytes value) — a NESTED construction as another fold's field
     // value (Wrap { p: Point { .. }, .. }); the inner fold evaluates
     // through the same emit path and yields exactly one descriptor
     if let Some(arr) = node.as_array()
-        && arr.inst == Bytecode::IRLIST
+        && arr.inst == Bytecode::IRLISTR
         && packcat_fold_parts(&arr.subs, policy).is_some()
     {
         return Some(1);
@@ -244,18 +300,12 @@ fn assembly_stack_effect(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Op
     if let Some(p1) = node.as_param1_single() {
         let inner = assembly_stack_effect(&*p1.subx, policy)?;
         return match op {
-            GET => Some(inner + 1),
             PUT => Some(inner - 1),
             _ => None,
         };
     }
-    if node.as_param1().is_some() {
-        return match op {
-            PU8 | PU16 => Some(1),
-            GET => Some(1),
-            DUPN | ROLL => Some(0),
-            _ => None,
-        };
+    if matches!(node, FitIR::PU8(_) | FitIR::PU16(_) | FitIR::GET(_)) {
+        return Some(1);
     }
     if node.as_params().is_some() {
         return match op {
@@ -283,15 +333,10 @@ fn assembly_stack_effect(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Op
             _ => None,
         };
     }
-    // bare leaves: the stack-machine ops the producers emit
     if node.as_leaf().is_some() {
         return match op {
-            P0 | P1 | P2 | P3 | PTRUE | PFALSE | DUP => Some(1),
-            GET0 | GET1 | GET2 | GET3 => Some(1),
-            SWAP => Some(0),
-            CAT | BYTE | POP | AST | REQ | ADD | SUB | MUL | DIV | EQ | NEQ | LT | LE | GT | GE => {
-                Some(-1)
-            }
+            P0 | P1 | P2 | P3 | PTRUE | PFALSE | GET0 | GET1 | GET2 | GET3 => Some(1),
+            POP => Some(-1),
             _ => None,
         };
     }
@@ -306,400 +351,99 @@ pub(crate) enum RegionOp {
     FrameSeg(usize),
 }
 
-/// S1 + B3 (S5 residue): the body-level A-family decode guard block
-/// — the `as`-decode twin of `GuardSite::Entry`'s FIXED-layout
-/// sequence (expr.rs): the head `[wire; DUP; SIZE∅; PU8 size; EQ; AST∅]`
-/// (6 subs; the producers push the size as PU8/PU16 and the assert tail as
-/// a noret single over Empty), then at FULL strength (L2+, registration
-/// row A) zero or more eager address-CTO units
-/// `[DUP; PU8 off; PU8 21; CUT; CTO p1-hr Address; POP∅]` (6 each) and
-/// zero or more bool normalization units
-/// `[DUP; PU8 off; PU8 1; CUT; PU8 0; BYTE; PU8 1; LE∅∅; AST∅]` (9 each).
-/// The guard validates the wire in place: its VALUE is the input wire
-/// itself (the wrapper IRNodeTyped carries hrtv). The varlen temp-slot
-/// walk stays outside this recognizer (the S5 walk family) — it refuses
-/// and the array falls to the directed boundary reject.
+/// Both entry and cast guards check a fixed width followed by address
+/// fields, then canonical boolean bytes. The caller checks the input and
+/// whether the final value must be discarded.
+fn fixed_guard(
+    subs: &[Box<FitIR>],
+    policy: &chain_policy::ChainPolicy,
+) -> Option<(u64, Vec<u64>, Vec<u64>, usize)> {
+    use Bytecode::*;
+    let literal = |i: usize| {
+        let value = crate::lang::ir_literal_value(subs.get(i)?, policy).ok()??;
+        u64::try_from(value.extract_u128().ok()?).ok()
+    };
+    if !stack_run(subs, 1, &[DUP, SIZE]) || !stack_run(subs, 4, &[EQ, AST]) {
+        return None;
+    }
+    let size = literal(3)?;
+    let mut j = 6;
+    let mut addresses = Vec::new();
+    while stack_run(subs, j, &[DUP]) && literal(j + 2)? != 1 {
+        if literal(j + 2)? != field::Address::SIZE as u64
+            || !stack_run(subs, j + 3, &[CUT])
+            || stack_param(subs.get(j + 4)?, CTO)? != crate::ValueTy::Address as u8
+            || subs.get(j + 5)?.as_leaf()?.inst != POP
+        {
+            return None;
+        }
+        addresses.push(literal(j + 1)?);
+        j += 6;
+    }
+    let mut bools = Vec::new();
+    while stack_run(subs, j, &[DUP]) {
+        if literal(j + 2)? != 1
+            || !stack_run(subs, j + 3, &[CUT])
+            || literal(j + 4)? != 0
+            || !stack_run(subs, j + 5, &[BYTE])
+            || literal(j + 6)? != 1
+            || !stack_run(subs, j + 7, &[LE, AST])
+        {
+            return None;
+        }
+        bools.push(literal(j + 1)?);
+        j += 9;
+    }
+    Some((size, addresses, bools, j))
+}
+
 pub(crate) fn decode_guard_block_parts<'a>(
     node: &'a FitIR,
     policy: &chain_policy::ChainPolicy,
 ) -> Option<(&'a FitIR, u64, Vec<u64>, Vec<u64>)> {
     let arr = node.as_array()?;
-    if !matches!(
-        arr.inst,
-        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
-    ) || arr.subs.len() < 6
-    {
-        return None;
-    }
-    let v = &*arr.subs[0];
-    if !arr.subs[1]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::DUP)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    if !arr.subs[2]
-        .as_single()
-        .map(|sg| sg.inst == Bytecode::SIZE && sg.subx.as_empty().is_some())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let size = crate::lang::ir_literal_value(&*arr.subs[3], policy)
-        .ok()
-        .flatten()
-        .and_then(|v| v.extract_u128().ok())
-        .and_then(|v| u64::try_from(v).ok())?;
-    // the EQ is the stack-machine compare encoded as a Double over two
-    // empties (eq_node, expr.rs) — the empties are operand slots the
-    // stack fills at run time
-    if !arr.subs[4]
-        .as_double()
-        .map(|d| {
-            d.inst == Bytecode::EQ && d.subx.as_empty().is_some() && d.suby.as_empty().is_some()
-        })
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    if arr.subs[5].bytecode() != Bytecode::AST as u8 || arr.subs[5].hasretval() {
-        return None;
-    }
-    let literal = |j: usize| -> Option<u64> {
-        crate::lang::ir_literal_value(&*arr.subs[j], policy)
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract_u128().ok())
-            .and_then(|v| u64::try_from(v).ok())
-    };
-    let is_leaf = |j: usize, inst: Bytecode| -> bool {
-        arr.subs
-            .get(j)
-            .and_then(|s| s.as_leaf())
-            .map(|l| l.inst == inst)
-            .unwrap_or(false)
-    };
-    let noret_ast = |j: usize| -> bool {
-        arr.subs
-            .get(j)
-            .map(|s| s.bytecode() == Bytecode::AST as u8 && !s.hasretval())
-            .unwrap_or(false)
-    };
-    // eager address-CTO units (full strength, L2+ — §9.6=A): the CUT slice
-    // width must be exactly an address (the CTO re-checks 21 at run time;
-    // any other declared width could never pass)
-    let mut addrs: Vec<u64> = Vec::new();
-    let mut j = 6;
-    while is_leaf(j, Bytecode::DUP) {
-        let off = literal(j + 1)?;
-        let w = literal(j + 2)?;
-        if w == 1 {
-            // the bool units follow (the builder emits addresses first) —
-            // hand the run over to the bool walk
-            break;
-        }
-        if w != field::Address::SIZE as u64 {
-            return None; // neither an address nor a bool unit — refuse
-        }
-        if !is_leaf(j + 3, Bytecode::CUT) {
-            return None;
-        }
-        if !arr
-            .subs
-            .get(j + 4)
-            .and_then(|s| s.as_param1_single())
-            .map(|p| {
-                p.inst == Bytecode::CTO
-                    && p.hrtv
-                    && p.para == crate::ValueTy::Address as u8
-                    && p.subx.as_empty().is_some()
-            })
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        if !is_leaf(j + 5, Bytecode::POP) {
-            return None;
-        }
-        addrs.push(off);
-        j += 6;
-    }
-    // bool normalization units (full strength, L2+)
-    let mut bools: Vec<u64> = Vec::new();
-    while is_leaf(j, Bytecode::DUP) {
-        let off = literal(j + 1)?;
-        let w = literal(j + 2)?;
-        if w != 1 {
-            return None; // a bool leaf is one canonical byte
-        }
-        if !is_leaf(j + 3, Bytecode::CUT)
-            || literal(j + 4) != Some(0)
-            || !is_leaf(j + 5, Bytecode::BYTE)
-            || literal(j + 6) != Some(1)
-        {
-            return None;
-        }
-        if !arr
-            .subs
-            .get(j + 7)
-            .and_then(|s| s.as_double())
-            .map(|d| {
-                d.inst == Bytecode::LE && d.subx.as_empty().is_some() && d.suby.as_empty().is_some()
-            })
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        if !noret_ast(j + 8) {
-            return None;
-        }
-        bools.push(off);
-        j += 9;
-    }
-    if j != arr.subs.len() {
-        return None; // nothing trailing the modeled units
-    }
-    Some((v, size, addrs, bools))
+    let (size, addresses, bools, end) = fixed_guard(arr, policy)?;
+    (end == arr.len()).then(|| (&*arr[0], size, addresses, bools))
 }
 
-/// R5 (+ the B3 S5 residue): the injected ENTRY decode guard run
-/// (GuardSite::Entry, FIXED layout) at subs[i] — the kernel
-/// parameter's guard (armed at L3 only, ruling IV-1):
-/// `[GET k; DUP; SIZE∅; PU8 n; EQ∅∅; AST∅]` (the C1/D-S12 total == W
-/// check, 6 subs) followed by ZERO OR MORE eager address-CTO units
-/// `[DUP; PU8 off; PU8 21; CUT; CTO p1-hr Address; POP∅]` (6 each — the
-/// §9.6=A eager version check; the slice width must be exactly an
-/// address), then ZERO OR MORE bool normalization units
-/// `[DUP; PU8 off; PU8 1; CUT; PU8 0; BYTE; PU8 1; LE∅∅; AST∅]` (9 each —
-/// the field byte must be canonical 0/1), then the tail `[POP]` (1).
-/// Returns (declared size, the address fields' offsets, the bool fields'
-/// offsets, consumed sub count).
 pub(crate) fn entry_guard_run_parts(
     subs: &[Box<FitIR>],
     i: usize,
     policy: &chain_policy::ChainPolicy,
 ) -> Option<(u64, Vec<u64>, Vec<u64>, usize)> {
-    let is_leaf = |j: usize, inst: Bytecode| -> bool {
-        subs.get(j)
-            .and_then(|s| s.as_leaf())
-            .map(|l| l.inst == inst)
-            .unwrap_or(false)
-    };
-    let is_empty_single = |j: usize, inst: Bytecode| -> bool {
-        subs.get(j)
-            .and_then(|s| s.as_single())
-            .map(|sg| sg.inst == inst && sg.subx.as_empty().is_some())
-            .unwrap_or(false)
-    };
-    let is_empty_double = |j: usize, inst: Bytecode| -> bool {
-        subs.get(j)
-            .and_then(|s| s.as_double())
-            .map(|d| d.inst == inst && d.subx.as_empty().is_some() && d.suby.as_empty().is_some())
-            .unwrap_or(false)
-    };
-    let is_noret_ast = |j: usize| -> bool {
-        subs.get(j)
-            .map(|s| s.bytecode() == Bytecode::AST as u8 && !s.hasretval())
-            .unwrap_or(false)
-    };
-    let literal = |j: usize| -> Option<u64> {
-        let node: &FitIR = subs.get(j)?.as_ref();
-        crate::lang::ir_literal_value(node, policy)
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract_u128().ok())
-            .and_then(|v| u64::try_from(v).ok())
-    };
-    // head: the slot GET (GET0..3 leaf variants or the high-slot Param1)
-    match subs.get(i)? {
-        s => {
-            let view = fuse_unwrap(&**s);
-            let known = view
-                .as_leaf()
-                .map(|l| {
-                    matches!(
-                        l.inst,
-                        Bytecode::GET0 | Bytecode::GET1 | Bytecode::GET2 | Bytecode::GET3
-                    )
-                })
-                .unwrap_or(false)
-                || view
-                    .as_param1_single()
-                    .map(|p| p.inst == Bytecode::GET)
-                    .unwrap_or(false);
-            if !known {
-                return None;
-            }
-        }
-    }
-    let mut j = i + 1;
-    if !is_leaf(j, Bytecode::DUP) {
+    use Bytecode::*;
+    let run = subs.get(i..)?;
+    let input = fuse_unwrap(run.first()?);
+    if !matches!(input.opcode(), Some(GET0 | GET1 | GET2 | GET3 | GET)) {
         return None;
     }
-    j += 1;
-    if !is_empty_single(j, Bytecode::SIZE) {
+    let (size, addresses, bools, end) = fixed_guard(run, policy)?;
+    if !(1..=65535).contains(&size) || run.get(end)?.as_leaf()?.inst != POP {
         return None;
     }
-    j += 1;
-    let size = literal(j)?;
-    if size == 0 || size > 65535 {
-        return None;
-    }
-    j += 1;
-    if !is_empty_double(j, Bytecode::EQ) {
-        return None;
-    }
-    j += 1;
-    if !is_noret_ast(j) {
-        return None;
-    }
-    j += 1;
-    // eager address-CTO units (§9.6=A; the L3 boundary) — the CUT slice
-    // width must be exactly an address (the CTO re-checks 21 at run time;
-    // any other declared width could never pass)
-    let mut addrs: Vec<u64> = Vec::new();
-    while is_leaf(j, Bytecode::DUP) {
-        let off = literal(j + 1)?;
-        let w = literal(j + 2)?;
-        if w == 1 {
-            // the bool units follow (the builder emits addresses first) —
-            // hand the run over to the bool walk
-            break;
-        }
-        if w != field::Address::SIZE as u64 {
-            return None; // neither an address nor a bool unit — refuse
-        }
-        if !is_leaf(j + 3, Bytecode::CUT) {
-            return None;
-        }
-        if !subs
-            .get(j + 4)
-            .and_then(|s| s.as_param1_single())
-            .map(|p| {
-                p.inst == Bytecode::CTO
-                    && p.hrtv
-                    && p.para == crate::ValueTy::Address as u8
-                    && p.subx.as_empty().is_some()
-            })
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        if !is_leaf(j + 5, Bytecode::POP) {
-            return None;
-        }
-        addrs.push(off);
-        j += 6;
-    }
-    // bool normalization units (C5-4; the L2+ constant domain)
-    let mut bools: Vec<u64> = Vec::new();
-    while is_leaf(j, Bytecode::DUP) {
-        let off = literal(j + 1)?;
-        let w = literal(j + 2)?;
-        if w != 1 {
-            return None; // a bool leaf is one canonical byte
-        }
-        if !is_leaf(j + 3, Bytecode::CUT)
-            || literal(j + 4) != Some(0)
-            || !is_leaf(j + 5, Bytecode::BYTE)
-            || literal(j + 6) != Some(1)
-            || !is_empty_double(j + 7, Bytecode::LE)
-            || !is_noret_ast(j + 8)
-        {
-            return None;
-        }
-        bools.push(off);
-        j += 9;
-    }
-    if !is_leaf(j, Bytecode::POP) {
-        return None;
-    }
-    j += 1;
-    Some((size, addrs, bools, j - i))
+    Some((size, addresses, bools, end + 1))
 }
 
-/// the assembly's assert tail at subs[i] — the dynamic-total
-/// check the parser appends behind the ITEMCAT on the merged branch
-/// (`DUP; SIZE∅; PU8 255; LE∅∅; AST∅`, 5 subs; the compile-proven
-/// static-total case elides it). Pure stack ops — no slot events; the
-/// fold consumes the run with one runtime compare against the folded
-/// wire's length (the AST's interpreter fault is assert(1)).
+/// Dynamic total-size assertion after the folded ITEMCAT.
 pub(crate) fn assembly_assert_tail(
     subs: &[Box<FitIR>],
     i: usize,
     policy: &chain_policy::ChainPolicy,
 ) -> bool {
-    if i + 5 > subs.len() {
-        return false;
-    }
-    if !subs[i]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::DUP)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    if !subs[i + 1]
-        .as_single()
-        .map(|sg| sg.inst == Bytecode::SIZE && sg.subx.as_empty().is_some())
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    let n = crate::lang::ir_literal_value(&*subs[i + 2], policy)
-        .ok()
-        .flatten()
-        .and_then(|v| v.extract_u128().ok());
-    if n != Some(255) {
-        return false;
-    }
-    if !subs[i + 3]
-        .as_double()
-        .map(|d| {
-            d.inst == Bytecode::LE && d.subx.as_empty().is_some() && d.suby.as_empty().is_some()
-        })
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    subs[i + 4].bytecode() == Bytecode::AST as u8 && !subs[i + 4].hasretval()
+    use Bytecode::*;
+    stack_run(subs, i, &[DUP, SIZE])
+        && stack_run(subs, i + 3, &[LE, AST])
+        && crate::lang::ir_literal_value(&subs[i + 2], policy)
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract_u128().ok())
+            == Some(255)
 }
 
-/// The D-S18 frame segment at subs[i]: the exact 5-shape unit the varlen
-/// producers emit — `DUP; SIZE∅; CU8∅; SWAP; CAT` (the SIZE/CU8 singles
-/// carry the push_empty sub).
+/// One variable-length field framed by its one-byte length.
 pub(crate) fn ds18_frame_segment(subs: &[Box<FitIR>], i: usize) -> bool {
-    if i + 5 > subs.len() {
-        return false;
-    }
-    if !subs[i]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::DUP)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    for (k, inst) in [(1usize, Bytecode::SIZE), (2usize, Bytecode::CU8)] {
-        if !subs[i + k]
-            .as_single()
-            .map(|sg| sg.inst == inst && sg.subx.as_empty().is_some())
-            .unwrap_or(false)
-        {
-            return false;
-        }
-    }
-    if !subs[i + 3]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::SWAP)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    subs[i + 4]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::CAT)
-        .unwrap_or(false)
+    use Bytecode::*;
+    stack_run(subs, i, &[DUP, SIZE, CU8, SWAP, CAT])
 }
 
 /// The foldable operation list over the region `subs[..region_end]`:
@@ -719,25 +463,12 @@ pub(crate) fn assembly_region_ops(
             i += 5;
             continue;
         }
-        // a bare stack-machine leaf (or an empty-sub single) outside a
-        // segment is a producer this fold does not interpret
-        let view = fuse_unwrap(&*subs[i]);
-        let bare_stack_leaf = view.as_leaf().is_some()
-            && matches!(
-                Bytecode::try_from_u8(view.bytecode()),
-                Ok(Bytecode::CAT)
-                    | Ok(Bytecode::BYTE)
-                    | Ok(Bytecode::SWAP)
-                    | Ok(Bytecode::DUP)
-                    | Ok(Bytecode::POP)
-                    | Ok(Bytecode::ITEMGET)
-            );
-        let empty_single = view.as_single().is_some()
-            && view
-                .as_single()
-                .map(|sg| sg.subx.as_empty().is_some())
-                .unwrap_or(false);
-        if bare_stack_leaf || empty_single {
+        // No standalone stack operation is a field value.
+        let view = fuse_unwrap(&subs[i]);
+        if view.as_bytecodes().is_some()
+            || stack_op(view).is_some()
+            || view.opcode() == Some(Bytecode::POP)
+        {
             return None;
         }
         // the value's own net effect must be exactly +1 (a field value)
@@ -752,7 +483,7 @@ pub(crate) fn assembly_region_ops(
 
 /// the source shape of a map-creating `PUT`: `new_map()` (a bare
 /// NEWMAP leaf) or `map{k0: v0, ..}` (the `[k0,v0,.., count, PACKMAP]`
-/// IRLIST wrapper built by `expr.rs parse_map_literal`; `count` is the
+/// IRLISTR wrapper built by `expr.rs parse_map_literal`; `count` is the
 /// TOTAL item count = 2 × pairs). Returns the item array + count.
 pub(crate) enum MapCreate<'a> {
     NewMap,
@@ -763,15 +494,9 @@ pub(crate) fn map_create_src<'a>(
     node: &'a FitIR,
     policy: &chain_policy::ChainPolicy,
 ) -> Option<MapCreate<'a>> {
-    if let Some(w) = node.as_wrap_one() {
-        return map_create_src(&*w.node, policy);
-    }
     // same wrapper transparency as list_create_src.
-    if let Some(n) = node.as_typed() {
-        return map_create_src(&*n.node, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return map_create_src(&*f.read, policy);
+    if let Some(inner) = node.expanded() {
+        return map_create_src(inner, policy);
     }
     let op = Bytecode::try_from_u8(node.bytecode()).ok()?;
     match op {
@@ -779,7 +504,7 @@ pub(crate) fn map_create_src<'a>(
             node.as_leaf()?;
             Some(MapCreate::NewMap)
         }
-        Bytecode::IRLIST => {
+        Bytecode::IRLISTR => {
             let arr = node.as_array()?;
             if arr.subs.len() < 2 {
                 return None;
@@ -827,17 +552,8 @@ pub(crate) fn map_slot_kind(slot: &[SlotTy], idx: usize) -> MapValKind {
 /// needs to reconstruct the receiver from generated code. A directly built
 /// low-level IRLIST still has to match the exact stack sequence and final POP.
 pub(crate) fn compound_assign_parts(node: &FitIR) -> Option<(&FitIR, &FitIR, &FitIR, Bytecode)> {
-    if let Some(c) = node.as_compound() {
-        let crate::ir::CompoundKind::Item {
-            value,
-            receiver,
-            index,
-        } = &c.kind
-        else {
-            return None;
-        };
-        crate::lang::compound::assign_symbol(c.op)?;
-        return Some((value, receiver, index, c.op));
+    if let Some(c) = node.as_item_update() {
+        return Some((&c.value, &c.receiver, &c.index, c.op.bytecode()));
     }
     let arr = node.as_array()?;
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 5 {
@@ -848,7 +564,7 @@ pub(crate) fn compound_assign_parts(node: &FitIR) -> Option<(&FitIR, &FitIR, &Fi
     let op = crate::lang::compound::item_compound_op(&raw.codes)?;
     // subs[4] must be the no-retval POP terminator discarding the container
     let tail = arr.subs[4].as_leaf()?;
-    if tail.inst != Bytecode::POP || tail.hrtv {
+    if tail.inst != Bytecode::POP {
         return None;
     }
     Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], op))
@@ -859,7 +575,7 @@ pub(crate) fn compound_assign_parts(node: &FitIR) -> Option<(&FitIR, &FitIR, &Fi
 /// list evaluates its integer RHS before the runtime fault, whereas a wide
 /// fragment on a list has always been rejected by the RV64 frontend.
 pub(crate) fn compact_local_update(node: &FitIR) -> Option<(&FitIR, u8, LxOp)> {
-    if let Some(c) = node.as_compound() {
+    if let Some(c) = node.as_local_update() {
         return c.compact_local();
     }
     let p = node.as_param1_single()?;
@@ -873,15 +589,11 @@ pub(crate) fn compact_local_update(node: &FitIR) -> Option<(&FitIR, u8, LxOp)> {
 /// High slots do not fit in XOP. Their explicit assignment and lifted
 /// GET/SWAP/op/PUT sequence share the same right-hand-side-first semantics.
 pub(crate) fn local_compound_assign_parts(node: &FitIR) -> Option<(&FitIR, u8, Bytecode)> {
-    if let Some(c) = node.as_compound() {
-        let crate::ir::CompoundKind::Local { slot, value } = &c.kind else {
-            return None;
-        };
-        if *slot < crate::lang::compound::LOCAL_COMPOUND_XOP_LIMIT {
+    if let Some(c) = node.as_local_update() {
+        if c.slot < crate::lang::compound::LOCAL_COMPOUND_XOP_LIMIT {
             return None;
         }
-        crate::lang::compound::assign_symbol(c.op)?;
-        return Some((value, *slot, c.op));
+        return Some((&c.value, c.slot, c.op.bytecode()));
     }
     let arr = node.as_array()?;
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 2 {
@@ -905,14 +617,11 @@ pub(crate) fn field_write_stmt_parts(node: &FitIR) -> Option<(&FitIR, &FitIR, &F
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 5 {
         return None;
     }
-    let set = arr.subs[3].as_leaf()?;
-    // push_inst leaves carry hrtv=true (ITEMSET yields the receiver); the
-    // trailing POP is the explicit noret discard.
-    if set.inst != Bytecode::ITEMSET || !set.hrtv {
+    if stack_op(&arr.subs[3]) != Some(Bytecode::ITEMSET) {
         return None;
     }
     let tail = arr.subs[4].as_leaf()?;
-    if tail.inst != Bytecode::POP || tail.hrtv {
+    if tail.inst != Bytecode::POP {
         return None;
     }
     Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2]))
@@ -931,31 +640,27 @@ pub(crate) fn field_compound_stmt_parts(
         return None;
     }
     // subs[3]/subs[5]: the DUPN 2 / ROLL 3 shuffle leaves
-    let dupn = arr.subs[3].as_param1()?;
-    if dupn.inst != Bytecode::DUPN || dupn.para != 2 || !dupn.hrtv {
+    if stack_param(&arr.subs[3], Bytecode::DUPN)? != 2 {
         return None;
     }
-    let get = arr.subs[4].as_leaf()?;
-    if get.inst != Bytecode::ITEMGET || !get.hrtv {
+    if stack_op(&arr.subs[4]) != Some(Bytecode::ITEMGET) {
         return None;
     }
-    let roll = arr.subs[5].as_param1()?;
-    if roll.inst != Bytecode::ROLL || roll.para != 3 || !roll.hrtv {
+    if stack_param(&arr.subs[5], Bytecode::ROLL)? != 3 {
         return None;
     }
     // subs[6]: the arithmetic leaf (ADD/SUB/MUL/DIV)
-    let aop = arr.subs[6].as_leaf().map(|l| l.inst).filter(|inst| {
+    let aop = stack_op(&arr.subs[6]).filter(|inst| {
         matches!(
             inst,
             Bytecode::ADD | Bytecode::SUB | Bytecode::MUL | Bytecode::DIV
         )
     })?;
-    let set = arr.subs[7].as_leaf()?;
-    if set.inst != Bytecode::ITEMSET || !set.hrtv {
+    if stack_op(&arr.subs[7]) != Some(Bytecode::ITEMSET) {
         return None;
     }
     let tail = arr.subs[8].as_leaf()?;
-    if tail.inst != Bytecode::POP || tail.hrtv {
+    if tail.inst != Bytecode::POP {
         return None;
     }
     Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], aop))
@@ -973,92 +678,66 @@ pub(crate) fn value_field_write_stmt_parts(node: &FitIR) -> Option<(&FitIR, &Fit
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 5 {
         return None;
     }
-    let set = arr.subs[3].as_leaf()?;
-    if set.inst != Bytecode::BUFSET || !set.hrtv {
+    if stack_op(&arr.subs[3]) != Some(Bytecode::BUFSET) {
         return None;
     }
-    let put = arr.subs[4].as_param1_single()?;
-    if put.inst != Bytecode::PUT {
-        return None;
+    let put = stack_param(&arr.subs[4], Bytecode::PUT)?;
+    Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], put))
+}
+
+fn field_read_width(read: &[Box<FitIR>]) -> Option<u32> {
+    use Bytecode::*;
+    match read {
+        [byte] if stack_op(byte) == Some(BYTE) => Some(1),
+        [len, cut] | [len, cut, _] if stack_op(cut) == Some(CUT) => {
+            let width = u32::try_from(plain_int_literal(len)?).ok()?;
+            let cast = match width {
+                1 => CU8,
+                2 => CU16,
+                4 => CU32,
+                8 => CU64,
+                16 => CU128,
+                _ => return None,
+            };
+            (read.len() == 2 || stack_op(&read[2]) == Some(cast)).then_some(width)
+        }
+        _ => None,
     }
-    Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], put.para))
 }
 
 /// the value-form field compound `p.x op= v` — the D-S16 chain
 /// `[v; GET p; PU8 off; DUPN 2; read…; ROLL 3; op; BUFSET; PUT p]` (expr.rs
 /// assign_field's compound arm). The read form is width-shaped:
 /// `{BYTE}` (u8) | `{PU8 len; CUT}` (bool) | `{PU8 len; CUT; cast}` (other
-/// uints) — 9/10/11 subs. Returns (value, receiver, ost, put_slot, aop).
+/// uints) — 9/10/11 subs. Returns (value, receiver, ost, put_slot, aop, width).
 pub(crate) fn value_field_compound_stmt_parts(
     node: &FitIR,
-) -> Option<(&FitIR, &FitIR, &FitIR, u8, Bytecode)> {
+) -> Option<(&FitIR, &FitIR, &FitIR, u8, Bytecode, u32)> {
     let arr = node.as_array()?;
     if arr.inst != Bytecode::IRLIST || !(9..=11).contains(&arr.subs.len()) {
         return None;
     }
     let n = arr.subs.len();
     // shuffle leaves: DUPN 2 after the offset literal, ROLL 3 before the op
-    let dupn = arr.subs[3].as_param1()?;
-    if dupn.inst != Bytecode::DUPN || dupn.para != 2 || !dupn.hrtv {
+    if stack_param(&arr.subs[3], Bytecode::DUPN)? != 2 {
         return None;
     }
-    let roll = arr.subs[n - 4].as_param1()?;
-    if roll.inst != Bytecode::ROLL || roll.para != 3 || !roll.hrtv {
+    if stack_param(&arr.subs[n - 4], Bytecode::ROLL)? != 3 {
         return None;
     }
     // read form: {BYTE} | {PU8 len, CUT} | {PU8 len, CUT, cast}
-    let byte_form = arr.subs[4]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::BYTE)
-        .unwrap_or(false);
-    let cut_form = arr.subs[4]
-        .as_param1()
-        .filter(|p| matches!(p.inst, Bytecode::PU8 | Bytecode::PU16))
-        .is_some()
-        && arr.subs[5]
-            .as_leaf()
-            .map(|l| l.inst == Bytecode::CUT)
-            .unwrap_or(false);
-    let read_len = match (byte_form, cut_form, n) {
-        (true, false, 9) => 1usize,
-        (false, true, 10) | (false, true, 11) => 2usize,
-        _ => return None,
-    };
-    if n == 11 {
-        // the third read sub is a cast leaf (CU8/CU16/CU32/CU64 family)
-        let is_cast = arr.subs[6]
-            .as_single()
-            .map(|s| {
-                matches!(
-                    s.inst,
-                    Bytecode::CU8
-                        | Bytecode::CU16
-                        | Bytecode::CU32
-                        | Bytecode::CU64
-                        | Bytecode::CU128
-                )
-            })
-            .unwrap_or(false);
-        if !is_cast {
-            return None;
-        }
-    }
-    let _ = read_len;
-    let aop = arr.subs[n - 3].as_leaf().map(|l| l.inst).filter(|inst| {
+    let width = field_read_width(&arr.subs[4..n - 4])?;
+    let aop = stack_op(&arr.subs[n - 3]).filter(|inst| {
         matches!(
             inst,
             Bytecode::ADD | Bytecode::SUB | Bytecode::MUL | Bytecode::DIV
         )
     })?;
-    let set = arr.subs[n - 2].as_leaf()?;
-    if set.inst != Bytecode::BUFSET || !set.hrtv {
+    if stack_op(&arr.subs[n - 2]) != Some(Bytecode::BUFSET) {
         return None;
     }
-    let put = arr.subs[n - 1].as_param1_single()?;
-    if put.inst != Bytecode::PUT {
-        return None;
-    }
-    Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], put.para, aop))
+    let put = stack_param(&arr.subs[n - 1], Bytecode::PUT)?;
+    Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], put, aop, width))
 }
 
 /// the value-container field patch `coll[i].x = v` — the
@@ -1076,12 +755,10 @@ pub(crate) fn item_field_patch_stmt_parts<'a>(
     if arr.inst != Bytecode::IRLIST || arr.subs.len() != 9 {
         return None;
     }
-    let dupn = arr.subs[2].as_param1()?;
-    if dupn.inst != Bytecode::DUPN || dupn.para != 2 || !dupn.hrtv {
+    if stack_param(&arr.subs[2], Bytecode::DUPN)? != 2 {
         return None;
     }
-    let get = arr.subs[3].as_leaf()?;
-    if get.inst != Bytecode::ITEMGET || !get.hrtv {
+    if stack_op(&arr.subs[3]) != Some(Bytecode::ITEMGET) {
         return None;
     }
     let off = crate::lang::ir_literal_value(&*arr.subs[4], policy)
@@ -1089,16 +766,14 @@ pub(crate) fn item_field_patch_stmt_parts<'a>(
         .flatten()
         .and_then(|v| v.extract_u128().ok())
         .and_then(|v| u64::try_from(v).ok())?;
-    let bufset = arr.subs[6].as_leaf()?;
-    if bufset.inst != Bytecode::BUFSET || !bufset.hrtv {
+    if stack_op(&arr.subs[6]) != Some(Bytecode::BUFSET) {
         return None;
     }
-    let set = arr.subs[7].as_leaf()?;
-    if set.inst != Bytecode::ITEMSET || !set.hrtv {
+    if stack_op(&arr.subs[7]) != Some(Bytecode::ITEMSET) {
         return None;
     }
     let tail = arr.subs[8].as_leaf()?;
-    if tail.inst != Bytecode::POP || tail.hrtv {
+    if tail.inst != Bytecode::POP {
         return None;
     }
     Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[5], off))
@@ -1109,22 +784,20 @@ pub(crate) fn item_field_patch_stmt_parts<'a>(
 /// `[v; coll; idx; DUPN 2; ITEMGET; PU8 off; DUPN 2; read…; ROLL 5; op;
 /// BUFSET; ITEMSET; POP]` — the read form is width-shaped (`{BYTE}` u8 |
 /// `{PU8 len; CUT}` bool | `{PU8 len; CUT; cast}` uints) — 13/14/15 subs.
-/// Returns (value, coll, idx, off, aop).
+/// Returns (value, coll, idx, off, aop, width).
 pub(crate) fn item_field_compound_stmt_parts<'a>(
     node: &'a FitIR,
     policy: &chain_policy::ChainPolicy,
-) -> Option<(&'a FitIR, &'a FitIR, &'a FitIR, u64, Bytecode)> {
+) -> Option<(&'a FitIR, &'a FitIR, &'a FitIR, u64, Bytecode, u32)> {
     let arr = node.as_array()?;
     if arr.inst != Bytecode::IRLIST || !(13..=15).contains(&arr.subs.len()) {
         return None;
     }
     let n = arr.subs.len();
-    let dupn = arr.subs[3].as_param1()?;
-    if dupn.inst != Bytecode::DUPN || dupn.para != 2 || !dupn.hrtv {
+    if stack_param(&arr.subs[3], Bytecode::DUPN)? != 2 {
         return None;
     }
-    let get = arr.subs[4].as_leaf()?;
-    if get.inst != Bytecode::ITEMGET || !get.hrtv {
+    if stack_op(&arr.subs[4]) != Some(Bytecode::ITEMGET) {
         return None;
     }
     let off = crate::lang::ir_literal_value(&*arr.subs[5], policy)
@@ -1132,69 +805,31 @@ pub(crate) fn item_field_compound_stmt_parts<'a>(
         .flatten()
         .and_then(|v| v.extract_u128().ok())
         .and_then(|v| u64::try_from(v).ok())?;
-    let dupn2 = arr.subs[6].as_param1()?;
-    if dupn2.inst != Bytecode::DUPN || dupn2.para != 2 || !dupn2.hrtv {
+    if stack_param(&arr.subs[6], Bytecode::DUPN)? != 2 {
         return None;
     }
     // read form at 7..
-    let byte_form = arr.subs[7]
-        .as_leaf()
-        .map(|l| l.inst == Bytecode::BYTE)
-        .unwrap_or(false);
-    let cut_form = arr.subs[7]
-        .as_param1()
-        .filter(|p| matches!(p.inst, Bytecode::PU8 | Bytecode::PU16))
-        .is_some()
-        && arr.subs[8]
-            .as_leaf()
-            .map(|l| l.inst == Bytecode::CUT)
-            .unwrap_or(false);
-    match (byte_form, cut_form, n) {
-        (true, false, 13) | (false, true, 14) | (false, true, 15) => {}
-        _ => return None,
-    }
-    if n == 15 {
-        // the third read sub is the cast leaf family
-        let is_cast = arr.subs[9]
-            .as_single()
-            .map(|sg| {
-                matches!(
-                    sg.inst,
-                    Bytecode::CU8
-                        | Bytecode::CU16
-                        | Bytecode::CU32
-                        | Bytecode::CU64
-                        | Bytecode::CU128
-                )
-            })
-            .unwrap_or(false);
-        if !is_cast {
-            return None;
-        }
-    }
-    let roll = arr.subs[n - 5].as_param1()?;
-    if roll.inst != Bytecode::ROLL || roll.para != 5 || !roll.hrtv {
+    let width = field_read_width(&arr.subs[7..n - 5])?;
+    if stack_param(&arr.subs[n - 5], Bytecode::ROLL)? != 5 {
         return None;
     }
-    let aop = arr.subs[n - 4].as_leaf().map(|l| l.inst).filter(|inst| {
+    let aop = stack_op(&arr.subs[n - 4]).filter(|inst| {
         matches!(
             inst,
             Bytecode::ADD | Bytecode::SUB | Bytecode::MUL | Bytecode::DIV
         )
     })?;
-    let bufset = arr.subs[n - 3].as_leaf()?;
-    if bufset.inst != Bytecode::BUFSET || !bufset.hrtv {
+    if stack_op(&arr.subs[n - 3]) != Some(Bytecode::BUFSET) {
         return None;
     }
-    let set = arr.subs[n - 2].as_leaf()?;
-    if set.inst != Bytecode::ITEMSET || !set.hrtv {
+    if stack_op(&arr.subs[n - 2]) != Some(Bytecode::ITEMSET) {
         return None;
     }
     let tail = arr.subs[n - 1].as_leaf()?;
-    if tail.inst != Bytecode::POP || tail.hrtv {
+    if tail.inst != Bytecode::POP {
         return None;
     }
-    Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], off, aop))
+    Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], off, aop, width))
 }
 
 /// Does this expression's VALUE classify as a list under the shape set?
@@ -1207,26 +842,17 @@ pub(crate) fn expr_is_list_valued(
     policy: &chain_policy::ChainPolicy,
 ) -> bool {
     // the honest retval lives on the ORIGINAL node — a decode-guard
-    // wrapper declares hrtv=true over a statement-shaped inner block, so the
+    // wrapper returns a value over a statement-shaped inner block, so the
     // IRBLOCK/IRLIST arm below must consult the wrapper's own declaration.
-    let hr = node.hasretval();
-    if let Some(w) = node.as_wrap_one() {
-        return expr_is_list_valued(&*w.node, slot, policy);
-    }
-    if let Some(n) = node.as_typed() {
-        let inner = &*n.node;
+    let hr = node.return_value();
+    if let Some(inner) = node.expanded() {
         return expr_is_list_valued_inner(inner, slot, hr, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        let read = &*f.read;
-        return expr_is_list_valued_inner(read, slot, hr, policy);
     }
     expr_is_list_valued_inner(node, slot, hr, policy)
 }
 
 /// The wrapper-free body of `expr_is_list_valued` (`hr` = the ORIGINAL
-/// node's retval declaration — an IRList array's own hasretval follows its
-/// last sub, which lies for wrapper-declared keep-values).
+/// node's retval declaration, which can differ from its inner operand).
 fn expr_is_list_valued_inner(
     node: &FitIR,
     slot: &[SlotTy],
@@ -1240,12 +866,12 @@ fn expr_is_list_valued_inner(
     match op {
         NEWLIST | PACKLIST | APPEND | CLEAR => true,
         // ITEMSET yields the receiver itself (bytecode metadata
-        // hasretval=1) — at a block drop position it is the admitted
+        // return_value=1) — at a block drop position it is the admitted
         // mutation statement form; in a value position the escape check
         // rejects the consumer, exactly like APPEND.
         ITEMSET => true,
         // remove/insert yield the receiver (bytecode metadata
-        // hasretval=1) — a pair-marked node at a block drop position is
+        // return_value=1) — a pair-marked node at a block drop position is
         // the admitted mutation form (the escape-check gate consults the
         // pair marks); unmarked nodes were already plan-rejected.
         REMOVE | INSERT => true,
@@ -1262,7 +888,7 @@ fn expr_is_list_valued_inner(
         // the compound item assignment's IRList shape is a
         // statement (its POP tail discards the container) — at a block drop
         // position it is the admitted mutation form, like APPEND/ITEMSET.
-        IRLIST | IRBLOCK | IRBLOCKR if compound_assign_parts(node).is_some() => true,
+        IRLIST | IRLISTR | IRBLOCK | IRBLOCKR if compound_assign_parts(node).is_some() => true,
         GET | GET0 | GET1 | GET2 | GET3 => slot_get_index(node, policy)
             .map(|i| {
                 matches!(
@@ -1278,7 +904,7 @@ fn expr_is_list_valued_inner(
                     || expr_is_list_valued(&*t.subz, slot, policy)
             })
             .unwrap_or(false),
-        IRLIST | IRBLOCK | IRBLOCKR => node
+        IRLIST | IRLISTR | IRBLOCK | IRBLOCKR => node
             .as_array()
             .filter(|_| hr)
             .and_then(|a| a.subs.last())
@@ -1298,15 +924,9 @@ pub(crate) fn expr_is_map_valued(
     slot: &[SlotTy],
     policy: &chain_policy::ChainPolicy,
 ) -> bool {
-    let hr = node.hasretval(); // the wrapper's honest declaration
-    if let Some(w) = node.as_wrap_one() {
-        return expr_is_map_valued(&*w.node, slot, policy);
-    }
-    if let Some(n) = node.as_typed() {
-        return expr_is_map_valued_inner(&*n.node, slot, hr, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return expr_is_map_valued_inner(&*f.read, slot, hr, policy);
+    let hr = node.return_value(); // the wrapper's honest declaration
+    if let Some(inner) = node.expanded() {
+        return expr_is_map_valued_inner(inner, slot, hr, policy);
     }
     expr_is_map_valued_inner(node, slot, hr, policy)
 }
@@ -1330,7 +950,7 @@ fn expr_is_map_valued_inner(
     };
     match op {
         NEWMAP | PACKMAP => true,
-        // mutation ops yield the receiver map (hasretval=1); the admitted
+        // mutation ops yield the receiver map (return_value=1); the admitted
         // consumer is the statement drop position (plan intercepts the arm)
         INSERT | REMOVE | ITEMSET => node
             .as_triple()
@@ -1351,7 +971,7 @@ fn expr_is_map_valued_inner(
                     || expr_is_map_valued(&*t.subz, slot, policy)
             })
             .unwrap_or(false),
-        IRLIST | IRBLOCK | IRBLOCKR => node
+        IRLIST | IRLISTR | IRBLOCK | IRBLOCKR => node
             .as_array()
             .filter(|_| hr)
             .and_then(|a| a.subs.last())
@@ -1372,16 +992,10 @@ pub(crate) fn list_slot_get(
     slot: &[SlotTy],
     policy: &chain_policy::ChainPolicy,
 ) -> Option<usize> {
-    if let Some(w) = node.as_wrap_one() {
-        return list_slot_get(&*w.node, slot, policy);
-    }
     // A wrapper over a slot GET (`q as list`, the L1-typed alias)
     // views as the GET itself.
-    if let Some(n) = node.as_typed() {
-        return list_slot_get(&*n.node, slot, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return list_slot_get(&*f.read, slot, policy);
+    if let Some(inner) = node.expanded() {
+        return list_slot_get(inner, slot, policy);
     }
     if !matches!(
         Bytecode::try_from_u8(node.bytecode()).ok(),
@@ -1431,16 +1045,10 @@ pub(crate) fn list_bind_src(
     slot: &[SlotTy],
     policy: &chain_policy::ChainPolicy,
 ) -> Option<ListBindSrc> {
-    if let Some(w) = node.as_wrap_one() {
-        return list_bind_src(&*w.node, slot, policy);
-    }
     // A struct sideband over an admitted bind source (`q as list`
     // alias, a typed call result) views as the source itself.
-    if let Some(n) = node.as_typed() {
-        return list_bind_src(&*n.node, slot, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return list_bind_src(&*f.read, slot, policy);
+    if let Some(inner) = node.expanded() {
+        return list_bind_src(inner, slot, policy);
     }
     let op = Bytecode::try_from_u8(node.bytecode()).ok()?;
     use Bytecode::*;
@@ -1490,17 +1098,11 @@ pub(crate) fn expr_touches_slot(
     s: usize,
     policy: &chain_policy::ChainPolicy,
 ) -> bool {
-    if let Some(w) = node.as_wrap_one() {
-        return expr_touches_slot(&*w.node, s, policy);
-    }
     // struct wrappers hide their slot reads (a field read's GET
     // lives inside `read`) — the receiver-free pair discipline must see
     // them.
-    if let Some(n) = node.as_typed() {
-        return expr_touches_slot(&*n.node, s, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return expr_touches_slot(&*f.read, s, policy);
+    if let Some(inner) = node.expanded() {
+        return expr_touches_slot(inner, s, policy);
     }
     if slot_get_index(node, policy)
         .map(|i| i as usize == s)
@@ -1519,17 +1121,11 @@ pub(crate) fn expr_touches_slot(
 /// nested statement nodes, and the subsumed INSERT skips its dispatch —
 /// any statement form inside would desync the numbering.
 pub(crate) fn expr_has_stmt_form(node: &FitIR) -> bool {
-    if let Some(w) = node.as_wrap_one() {
-        return expr_has_stmt_form(&*w.node);
-    }
     // A struct wrapper's inner block/IRLIST IS a statement form
     // (decode guards are statement-shaped blocks) — the statement-numbering
     // cursor discipline must see it.
-    if let Some(n) = node.as_typed() {
-        return expr_has_stmt_form(&*n.node);
-    }
-    if let Some(f) = node.as_field_read() {
-        return expr_has_stmt_form(&*f.read);
+    if let Some(inner) = node.expanded() {
+        return expr_has_stmt_form(inner);
     }
     let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
         return false;
@@ -1537,6 +1133,7 @@ pub(crate) fn expr_has_stmt_form(node: &FitIR) -> bool {
     if matches!(
         op,
         Bytecode::IRLIST
+            | Bytecode::IRLISTR
             | Bytecode::IRBLOCK
             | Bytecode::IRBLOCKR
             | Bytecode::IRIF
@@ -1558,15 +1155,9 @@ pub(crate) fn list_receiver_slot(
     op: Bytecode,
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<usize> {
-    if let Some(w) = node.as_wrap_one() {
-        return list_receiver_slot(&*w.node, slot, op, policy);
-    }
     // A struct wrapper over the receiver GET views as the GET.
-    if let Some(n) = node.as_typed() {
-        return list_receiver_slot(&*n.node, slot, op, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return list_receiver_slot(&*f.read, slot, op, policy);
+    if let Some(inner) = node.expanded() {
+        return list_receiver_slot(inner, slot, op, policy);
     }
     match slot_get_index(node, policy)
         .filter(|i| matches!(slot.get(*i as usize), Some(SlotTy::List)))
@@ -1587,16 +1178,10 @@ pub(crate) fn list_any_receiver_slot(
     op: Bytecode,
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<usize> {
-    if let Some(w) = node.as_wrap_one() {
-        return list_any_receiver_slot(&*w.node, slot, op, policy);
-    }
     // A struct wrapper over the receiver GET views as the GET
     // (a `q.x` field read lowers to ITEMGET over the base GET).
-    if let Some(n) = node.as_typed() {
-        return list_any_receiver_slot(&*n.node, slot, op, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return list_any_receiver_slot(&*f.read, slot, op, policy);
+    if let Some(inner) = node.expanded() {
+        return list_any_receiver_slot(inner, slot, op, policy);
     }
     match slot_get_index(node, policy).filter(|i| {
         slot.get(*i as usize)
@@ -1618,15 +1203,9 @@ pub(crate) fn map_receiver_slot(
     op: Bytecode,
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<usize> {
-    if let Some(w) = node.as_wrap_one() {
-        return map_receiver_slot(&*w.node, slot, op, policy);
-    }
     // struct wrapper transparency (same face as the list receivers).
-    if let Some(n) = node.as_typed() {
-        return map_receiver_slot(&*n.node, slot, op, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return map_receiver_slot(&*f.read, slot, op, policy);
+    if let Some(inner) = node.expanded() {
+        return map_receiver_slot(inner, slot, op, policy);
     }
     match slot_get_index(node, policy).filter(|i| {
         slot.get(*i as usize)
@@ -1651,16 +1230,10 @@ pub(crate) fn bytes_receiver_slot(
     op: Bytecode,
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<usize> {
-    if let Some(w) = node.as_wrap_one() {
-        return bytes_receiver_slot(&*w.node, slot, op, policy);
-    }
     // struct wrapper transparency (a value-form field write's BUFSET
     // receiver may arrive wrapped).
-    if let Some(n) = node.as_typed() {
-        return bytes_receiver_slot(&*n.node, slot, op, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return bytes_receiver_slot(&*f.read, slot, op, policy);
+    if let Some(inner) = node.expanded() {
+        return bytes_receiver_slot(inner, slot, op, policy);
     }
     match slot_get_index(node, policy) {
         Some(i) if matches!(slot.get(i as usize), Some(SlotTy::Bytes)) => Ok(i as usize),

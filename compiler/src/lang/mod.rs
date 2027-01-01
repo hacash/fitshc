@@ -190,11 +190,11 @@ pub fn lang_to_ircode_with_sourcemap(
     Ok((crate::ir::encode_body(&ir)?, smap))
 }
 
+/// Emit a source fragment. A complete main call uses `bytecode_for`.
 #[cfg(feature = "syntax")]
 pub fn lang_to_bytecode(langscript: &str, policy: &chain_policy::ChainPolicy) -> Ret<Vec<u8>> {
     let ir = lang_to_irnode(langscript, policy)?;
-    let codes = ir.codegen()?;
-    Ok(codes)
+    Ok(hvm_codegen::codegen(&lower_body(&ir)?)?)
 }
 
 /// Compile a main call and check raw fragments against the same target.
@@ -206,7 +206,11 @@ pub fn bytecode_for(
     expected: vmwire::catalog::HostVersion,
 ) -> Ret<Vec<u8>> {
     let (ir, _) = parse_for(source, policy, hosts.require(expected)?)?;
-    let code = ir.codegen()?;
+    let code = hvm_codegen::codegen_body(
+        &lower_body(&ir)?,
+        vmwire::rt::verify::VerifyEntryStack::Empty,
+    )?;
+    vmwire::rt::verify::verify_bytecodes(&code)?;
     hosts.check_bytecode(&code)?;
     Ok(code)
 }

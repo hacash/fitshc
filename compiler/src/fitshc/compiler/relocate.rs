@@ -280,14 +280,16 @@ fn const_slot_face(
         .map(|(r, _)| r.ref_counts.get(name).copied().unwrap_or(0))
         .sum::<usize>()
         + unclaimed_refs;
+    // Some source operands disappear before emission, e.g. a local_alloc
+    // overwritten by frame sizing. They still depend on the binding, but
+    // cannot own a region. Keep these dependencies scoped to this unit.
+    let has_compile_time_face = sources.const_compile_time_faces.contains(name)
+        || records.iter().any(|(r, _)| r.erased_refs.contains(name));
     // unit bucketing: a const this unit never references — and that is
     // neither a definition-dependency source nor a compile-time face — is
     // not a slot OF this unit at all (a chain name for another unit skips
     // here instead of disguising as a non-burnable slot).
-    if total_refs == 0
-        && !sources.const_def_dep_names.contains(name)
-        && !sources.const_compile_time_faces.contains(name)
-    {
+    if total_refs == 0 && !sources.const_def_dep_names.contains(name) && !has_compile_time_face {
         return None;
     }
     let has_immediate_face = records
@@ -300,7 +302,7 @@ fn const_slot_face(
         refs_in_burnable_fns: refs_in_burnable,
         has_ref_in_non_burnable_fn: has_non_burnable_ref || has_immediate_face,
         has_definition_dependents: sources.const_def_dep_names.contains(name),
-        has_compile_time_face: sources.const_compile_time_faces.contains(name),
+        has_compile_time_face,
     };
     // Reference-count reconciliation: the burnable-side
     // tally minus immediate retires must equal the table's region count

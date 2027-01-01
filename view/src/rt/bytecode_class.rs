@@ -113,9 +113,10 @@ pub const fn classify_bytecode(op: Bytecode) -> OpcodeClass {
             NoDisp
         }
         // row F: IR nodes (never in runtime bytecode) / gas+misc
-        IRBYTECODE | IRLIST | IRBLOCK | IRBLOCKR | IRIF | IRIFR | IRWHILE | IRBREAK
-        | IRCONTINUE | IRLEAVE | ____________fa | ____________fb | ____________fc | BURN | NOP
-        | NT => NoDisp,
+        IRBYTECODE | IRLISTR | IRBLOCK | IRBLOCKR | IRIF | IRIFR | IRWHILE | IRBREAK
+        | IRCONTINUE | IRLEAVE | IRLIST | ____________fb | ____________fc | BURN | NOP | NT => {
+            NoDisp
+        }
     }
 }
 

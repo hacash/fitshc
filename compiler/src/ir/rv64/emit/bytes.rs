@@ -71,8 +71,8 @@ impl<'a> Lower<'a> {
     }
 
     /// S1 + B3 (S5 residue): the body-level A-family decode guard
-    /// block (fixed layout) — the head `[wire; DUP; SIZE∅; PU8 size; EQ;
-    /// AST∅]` plus the full-strength units (see `decode_guard_block_parts`).
+    /// block (fixed layout) — the head `[wire; DUP; SIZE; PU8 size; EQ;
+    /// AST]` plus the full-strength units (see `decode_guard_block_parts`).
     /// The wire evaluates KEEPING its descriptor (the guard's value is the
     /// input wire — the raw chain's AST pops only the condition); the
     /// length check faults the interpreter's assert exit (1) on a mismatch,
@@ -221,7 +221,7 @@ impl<'a> Lower<'a> {
 
     /* ---- C6 (impl/cat-u128fwd): CAT chain fusion ---- */
 
-    /// Is `node` (post-WRAP) a CAT whose lowering takes the DYNAMIC arm —
+    /// Is `node` a CAT whose lowering takes the DYNAMIC arm —
     /// no empty-side fold (`x ++ ""` / `"" ++ x`), not `lit ++ lit`, and no
     /// Root mark (a marked root lowers through
     /// `emit_fused_root`, never through its opcode arm — the recognizer
@@ -231,15 +231,9 @@ impl<'a> Lower<'a> {
     /// byte-for-byte.
     fn cat_dyn_parts<'n>(node: &'n FitIR, fuse: &FuseMap) -> Option<(&'n FitIR, &'n FitIR)> {
         let mut cur = node;
-        while let Some(w) = cur.as_wrap_one() {
-            cur = &*w.node;
-        }
         // struct wrapper transparency (a sideband over a CAT chain).
-        while let Some(n) = cur.as_typed() {
-            cur = &*n.node;
-        }
-        while let Some(f) = cur.as_field_read() {
-            cur = &*f.read;
+        while let Some(inner) = cur.expanded() {
+            cur = inner;
         }
         if fuse.contains_key(&node_addr(cur)) {
             return None;

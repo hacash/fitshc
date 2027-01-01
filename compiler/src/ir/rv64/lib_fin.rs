@@ -91,7 +91,7 @@ impl<'a> Lower<'a> {
     /// with the depth reject.
     pub(crate) fn fin_nil_guards(&mut self, flags: &[bool]) -> Ret<()> {
         let total = flags.len() * 2;
-        let base = match self.vstack.len().checked_sub(total) {
+        let base = match self.register_group_base(total) {
             Some(b) => b,
             None => {
                 return fail!(

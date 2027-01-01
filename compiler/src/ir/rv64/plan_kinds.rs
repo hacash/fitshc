@@ -99,24 +99,20 @@ pub(crate) fn nil_plan(
         /// may-Nil of an operand subtree: reads the children's recorded
         /// bits (they were walked before the consumer processes them)
         fn expr_may_nil(&self, node: &FitIR) -> bool {
-            if let Some(w) = node.as_wrap_one() {
-                return self.expr_may_nil(&*w.node);
-            }
             // struct wrapper transparency (a wrapped operand's
             // recorded bits live on the view node).
-            if let Some(n) = node.as_typed() {
-                return self.expr_may_nil(&*n.node);
-            }
-            if let Some(f) = node.as_field_read() {
-                return self.expr_may_nil(&*f.read);
+            if let Some(inner) = node.expanded() {
+                return self.expr_may_nil(inner);
             }
             match Bytecode::try_from_u8(node.bytecode()).ok() {
                 Some(Bytecode::CHOOSE) | Some(Bytecode::IRIFR) => {
                     let t = node.as_triple().expect("triple shape checked in walk");
                     self.expr_may_nil(&*t.suby) || self.expr_may_nil(&*t.subz)
                 }
-                Some(Bytecode::IRLIST) | Some(Bytecode::IRBLOCK) | Some(Bytecode::IRBLOCKR) => {
-                    if !node.hasretval() {
+                Some(Bytecode::IRLIST | Bytecode::IRLISTR)
+                | Some(Bytecode::IRBLOCK)
+                | Some(Bytecode::IRBLOCKR) => {
+                    if !node.return_value() {
                         return false;
                     }
                     let arr = node.as_array().expect("array shape checked in walk");
@@ -129,24 +125,10 @@ pub(crate) fn nil_plan(
             }
         }
         fn walk(&mut self, node: &FitIR, st: &mut Vec<bool>, policy: &chain_policy::ChainPolicy) {
-            if let Some(w) = node.as_wrap_one() {
-                self.walk(&*w.node, st, policy);
-                let v = self.occ_val(&*w.node);
-                self.plan.occ.entry(node_addr(node)).or_default().val = v;
-                return;
-            }
-            // struct wrapper transparency — same record-under-both
-            // convention as WRAP (the wrapper aliases the view's bits, the
-            // view keeps its own).
-            if let Some(n) = node.as_typed() {
-                self.walk(&*n.node, st, policy);
-                let v = self.occ_val(&*n.node);
-                self.plan.occ.entry(node_addr(node)).or_default().val = v;
-                return;
-            }
-            if let Some(f) = node.as_field_read() {
-                self.walk(&*f.read, st, policy);
-                let v = self.occ_val(&*f.read);
+            // Record the same fact at the operation and its expansion.
+            if let Some(inner) = node.expanded() {
+                self.walk(inner, st, policy);
+                let v = self.occ_val(inner);
                 self.plan.occ.entry(node_addr(node)).or_default().val = v;
                 return;
             }
@@ -313,7 +295,7 @@ pub(crate) fn nil_plan(
                     }
                     // value-position blocks pass their LAST sub's value
                     // through (Nil included)
-                    if node.hasretval() && matches!(op, IRLIST | IRBLOCK | IRBLOCKR) {
+                    if node.return_value() && matches!(op, IRLIST | IRLISTR | IRBLOCK | IRBLOCKR) {
                         let arr = node.as_array().unwrap();
                         let v = arr.subs.last().map(|s| self.occ_val(&**s)).unwrap_or(false);
                         self.plan.occ.entry(node_addr(node)).or_default().val = v;
@@ -357,10 +339,8 @@ pub(crate) enum FuseForm {
     BeVar,
 }
 
-/// Node key → mark. Root marks sit on the FIRST non-WRAP node of the
-/// group's value root (the node eval() actually dispatches on); Skip
-/// marks sit on the chain-continuation PUT statements (post-WRAP, the
-/// node stmt_one_inner dispatches on).
+/// Root marks identify the value root dispatched by eval(). Skip marks
+/// identify the following PUT statements dispatched by stmt_one_inner().
 #[derive(Clone, Debug)]
 pub(crate) enum FuseMark {
     Root { form: FuseForm, c0: u64, n: u64 },
@@ -379,8 +359,7 @@ pub(crate) type FuseMap = HashMap<usize, FuseMark>;
 /* subsumed. Everything else keeps the opcode-named reject.            */
 /* ------------------------------------------------------------------ */
 
-/// One recognized pair, recorded by plan() on the REMOVE statement node
-/// (post-WRAP address — the node the statement dispatch sees).
+/// One recognized pair, recorded by plan() on the REMOVE statement node.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PairRec {
     /// shared receiver slot (the paired touch forces the Growable class)
@@ -414,25 +393,17 @@ pub(crate) struct PairPlan {
 }
 
 pub(crate) fn fuse_unwrap(node: &FitIR) -> &FitIR {
-    // WRAP is transparent; CU64 is the identity cast on Int (rv64 values
+    // CU64 is the identity cast on Int (rv64 values
     // are 64-bit) and carries no runtime guard. CU8/16/32 NARROW with a
     // runtime 71 face — deliberately NOT unwrapped (fail-safe: a cast
     // wrapped leaf is simply not recognized). C3-R1: the struct wrapper set
-    // (IRNodeTyped / IRNodeFieldRead) is equally transparent — a field read
+    // (constructs, conversions and field operations) is equally transparent — a field read
     // inside a fusion term (`l[q.x]`, a byte leaf over a field) views as its
     // ITEMGET subtree.
     let mut cur = node;
     loop {
-        if let Some(w) = cur.as_wrap_one() {
-            cur = &*w.node;
-            continue;
-        }
-        if let Some(n) = cur.as_typed() {
-            cur = &*n.node;
-            continue;
-        }
-        if let Some(f) = cur.as_field_read() {
-            cur = &*f.read;
+        if let Some(inner) = cur.expanded() {
+            cur = inner;
             continue;
         }
         if matches!(Bytecode::try_from_u8(cur.bytecode()), Ok(Bytecode::CU64))
@@ -754,7 +725,7 @@ pub(crate) fn fuse_try_chain(
         if !matches!(Bytecode::try_from_u8(u.bytecode()), Ok(Bytecode::PUT)) {
             return None;
         }
-        if u.hasretval() {
+        if u.return_value() {
             return None; // value-position PUT: never a statement chain link
         }
         let p = u.as_param1_single()?;
@@ -844,7 +815,7 @@ pub(crate) fn fuse_try_chain(
     if !matches!(n, 2 | 4 | 8) {
         return None;
     }
-    // mark: root on statement 0's value top (post-WRAP), Skip on the rest
+    // mark: root on statement 0's value top, Skip on the rest
     let (_, vtop) = get_put(&*subs[start], slot, "mark")?;
     marks.insert(
         node_addr(fuse_unwrap(vtop)),
@@ -855,7 +826,7 @@ pub(crate) fn fuse_try_chain(
         },
     );
     for j in 1..n as usize {
-        // Skip is keyed on the STATEMENT node (post-WRAP) — the node
+        // Skip is keyed on the STATEMENT node — the node
         // stmt_one_inner dispatches on
         marks.insert(node_addr(fuse_unwrap(&*subs[start + j])), FuseMark::Skip);
     }
@@ -891,7 +862,7 @@ pub(crate) fn fuse_scan_node(
     marks: &mut FuseMap,
     policy: &chain_policy::ChainPolicy,
 ) {
-    // expression-root recognition on the post-WRAP dispatch node
+    // expression-root recognition on the dispatch node
     let u = fuse_unwrap(node);
     if let Some((form, rs, c0, n)) = fuse_recognize_expr(u, slot, nilp, policy) {
         let _ = rs;
@@ -901,13 +872,13 @@ pub(crate) fn fuse_scan_node(
     let Ok(op) = Bytecode::try_from_u8(u.bytecode()) else {
         return;
     };
-    // statement arrays carry the keep-last flag (IRLIST/IRBLOCKR keep
+    // statement arrays carry the keep-last flag (IRLISTR/IRBLOCKR keep
     // their tail value; a chain ending there is refused inside the scan)
     if matches!(
         op,
-        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+        Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
     ) {
-        let keep = op != Bytecode::IRBLOCK;
+        let keep = op.return_value();
         if let Some(arr) = u.as_array() {
             // the PACKLIST creation wrapper ([elems…, count, PACKLIST]) has
             // no statement shape — chains cannot start, scan as plain nodes
@@ -1001,9 +972,6 @@ pub(crate) fn heap_uint_len(uty: u64) -> Option<usize> {
 /// length-0 heap (every non-empty access traps 44 at runtime).
 pub(crate) fn heap_plan(nodes: &[Box<FitIR>], seg_max: usize) -> Ret<Option<u8>> {
     fn walk(node: &FitIR, in_loop: bool, found: &mut Option<u8>, seg_max: usize) -> Ret<()> {
-        if let Some(w) = node.as_wrap_one() {
-            return walk(&*w.node, in_loop, found, seg_max);
-        }
         let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
             return Ok(());
         };
@@ -1068,37 +1036,23 @@ pub(crate) fn node_res_ty(
     slot: &[SlotTy],
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<Ty> {
-    if let Some(w) = node.as_wrap_one() {
-        return node_res_ty(&*w.node, slot, policy);
-    }
     // struct wrapper transparency — a creation (`ref S { .. }` /
     // `Point { .. }`) views as its IRList, a field read as its ITEMGET
     // subtree, a freeze as its ITEMCAT block. S1: the A-family
-    // decode guard (`w as Point`) is a hrtv wrapper over a STATEMENT-
+    // decode guard (`w as Point`) is a value wrapper over a STATEMENT-
     // shaped validation block (`…, AST` — the input wire re-validated in
     // place): its value is the input wire itself, i.e. bytes. A
     // value-shaped inner (the N=1 construction's `cast; CBYTES` wrap)
     // recurses as before.
-    if let Some(n) = node.as_typed() {
-        if n.hrtv
-            && let Some(arr) = n.node.as_array()
-            && !arr.subs.is_empty()
-            && arr
-                .subs
-                .last()
-                .map(|l| {
-                    // the assert tail: an AST with no retval (the
-                    // producers emit it as a noret single over Empty)
-                    l.bytecode() == Bytecode::AST as u8 && !l.hasretval()
-                })
-                .unwrap_or(false)
+    if let Some(inner) = node.expanded() {
+        if node.return_value()
+            && let Some(arr) = inner.as_array()
+            && let Some(tail) = arr.last()
+            && (tail.opcode() == Some(Bytecode::AST) || stack_op(tail) == Some(Bytecode::AST))
         {
             return Ok(Ty::Bytes);
         }
-        return node_res_ty(&*n.node, slot, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return node_res_ty(&*f.read, slot, policy);
+        return node_res_ty(inner, slot, policy);
     }
     let op = Bytecode::try_from_u8(node.bytecode())
         .map_err(|e| format!("rv64 lower: {e}"))
@@ -1234,7 +1188,7 @@ pub(crate) fn node_res_ty(
         // 255; LE; AST`, no retval): without this arm the block-as-value
         // query dies on the dead tail instead of typing the fold's value
         // (the pre-C1 layout typed through the ITEMCAT and worked).
-        IRLIST
+        IRLISTR
             if node
                 .as_array()
                 .map(|a| packcat_fold_parts(&a.subs, policy).is_some())
@@ -1248,14 +1202,15 @@ pub(crate) fn node_res_ty(
                 .ok_or_else(|| sys::err("rv64 lower: choose node shape unexpected"))?;
             node_res_ty(&*n.suby, slot, policy)?
         }
-        IRBLOCK | IRBLOCKR | IRLIST => {
+        IRBLOCK | IRLIST => return fail!("rv64 lower: block used as a value has no value child"),
+        IRBLOCKR | IRLISTR => {
             let n = node
                 .as_array()
                 .ok_or_else(|| sys::err("rv64 lower: block node shape unexpected"))?;
             // S5 tail fix (N18, the G-05 address-epilogue leg): the
             // body-level `as` decode guard block is statement-shaped — its
-            // VALUE is the input wire itself (bytes), per the IRNodeTyped
-            // hrtv arm above. A unit run that ENDS at the eager address-CTO
+            // VALUE is the input wire itself (bytes), per the conversion
+            // value arm above. A unit run that ENDS at the eager address-CTO
             // unit leaves the block's last sub a POP (no retval), so the
             // retval-child probe below refuses the block and every
             // downstream use dies at the lower ("no value child") while the
@@ -1265,7 +1220,7 @@ pub(crate) fn node_res_ty(
                 Ty::Bytes
             } else {
                 match n.subs.last() {
-                    Some(last) if last.hasretval() => node_res_ty(&**last, slot, policy)?,
+                    Some(last) if last.return_value() => node_res_ty(&**last, slot, policy)?,
                     _ => return fail!("rv64 lower: block used as a value has no value child"),
                 }
             }

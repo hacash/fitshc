@@ -10,6 +10,7 @@ impl<'a> Lower<'a> {
         nodes: &[Box<FitIR>],
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
+        self.plan_receiver_cells(nodes, policy);
         if self.frame_bytes > 2040 {
             if self.heap_bytes > 0 {
                 // task 7: the heap reservation rides the SAME kernel memory
@@ -217,7 +218,7 @@ impl<'a> Lower<'a> {
                 if let Some(consumed) = self.try_const_select_run(nodes, i, policy)? {
                     let cnt: usize = nodes[i..i + consumed]
                         .iter()
-                        .map(|n| stmt_walk_count(&**n))
+                        .map(|n| stmt_walk_count(&**n, policy))
                         .sum::<usize>();
                     // one table replaces the whole arm run: attribute its
                     // bytes to the run's walk-index span ([base+1 .. base+cnt])
@@ -240,7 +241,8 @@ impl<'a> Lower<'a> {
             // is subsumed (its dispatch is skipped, so the web_idx cursor
             // advances by both statements' counts explicitly).
             if let Some(ins) = self.pair_sibling(nodes, i) {
-                self.web_idx += stmt_walk_count(&*nodes[i]) + stmt_walk_count(&*nodes[i + 1]);
+                self.web_idx +=
+                    stmt_walk_count(&*nodes[i], policy) + stmt_walk_count(&*nodes[i + 1], policy);
                 self.emit_pair(&*nodes[i], ins, policy)?;
                 i += 2;
                 continue;
@@ -260,17 +262,11 @@ impl<'a> Lower<'a> {
         keep: bool,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
-        if let Some(w) = node.as_wrap_one() {
-            return self.stmt_one(&*w.node, keep, policy);
-        }
         // struct wrapper transparency — the numbering mirror
         // (`WebWalk::walk_stmt`) applies the same unwraps, so the statement
         // count stays aligned.
-        if let Some(n) = node.as_typed() {
-            return self.stmt_one(&*n.node, keep, policy);
-        }
-        if let Some(f) = node.as_field_read() {
-            return self.stmt_one(&*f.read, keep, policy);
+        if let Some(inner) = node.expanded() {
+            return self.stmt_one(inner, keep, policy);
         }
         // Debug side-channel: attribute the emitted bytes to the statement's
         // walk-index range. Mirrors `WebWalk::walk_stmt` numbering (every
@@ -301,11 +297,8 @@ impl<'a> Lower<'a> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         // statement-index cursor: +1 per statement node, mirroring
-        // `WebWalk::walk_stmt` exactly (WRAP transparent, Empty counted)
+        // `WebWalk::walk_stmt` exactly
         self.web_idx += 1;
-        if node.as_empty().is_some() {
-            return Ok(());
-        }
         // A chain-continuation PUT whose value is subsumed by
         // the fused wide load emitted at the chain head (the recognition
         // refuses keep-tail chains, so a skipped statement is never the
@@ -421,7 +414,8 @@ impl<'a> Lower<'a> {
         // events. The old field bytes load in place, the checked op runs at
         // the field width, the BE result stores back at the row offset
         // (fresh row copies never alias — the value-copy semantics).
-        if let Some((value, coll, idx, off, aop)) = item_field_compound_stmt_parts(node, policy) {
+        if let Some((value, coll, idx, off, aop, fw)) = item_field_compound_stmt_parts(node, policy)
+        {
             if keep {
                 return fail!(
                     "rv64 lower: opcode ITEMSET is outside the translatable kernel subset \
@@ -447,11 +441,6 @@ impl<'a> Lower<'a> {
             // field width from the read form: {BYTE} = u8, else the len
             // literal (the plan gate checked off + fw ≤ nb — the BYTE/CUT
             // faces are structurally dead)
-            let fw = node
-                .as_array()
-                .and_then(|a| a.subs[7].as_param1().map(|p| p.para as u32))
-                .unwrap_or(1)
-                .max(1);
             // 1. RHS value at its own web home (+1)
             self.web_idx = base + 1;
             self.eval_int(value, policy)?;
@@ -569,7 +558,8 @@ impl<'a> Lower<'a> {
         // keep their chain positions ({BYTE} → 71, {CUT} → 42), the checked
         // arithmetic runs at the field width, then the patch through
         // emit_bufset_patch and the PUT tail store at +n.
-        if let Some((value, receiver, ost, _put_slot, aop)) = value_field_compound_stmt_parts(node)
+        if let Some((value, receiver, ost, _put_slot, aop, fw)) =
+            value_field_compound_stmt_parts(node)
         {
             if keep {
                 return fail!(
@@ -581,11 +571,6 @@ impl<'a> Lower<'a> {
             let n = node.as_array().map(|a| a.subs.len()).unwrap_or(9);
             let base = self.web_idx;
             // field width from the read form: {BYTE} = u8, else the len literal
-            let fw = node
-                .as_array()
-                .and_then(|a| a.subs[4].as_param1().map(|p| p.para as u32))
-                .unwrap_or(1)
-                .max(1);
             if fw > 8 {
                 return fail!(
                     "rv64 lower: opcode BUFSET is outside the translatable kernel subset \
@@ -673,6 +658,7 @@ impl<'a> Lower<'a> {
                 false,
                 Some(fw * 8),
                 self.tracked.get(s).copied().unwrap_or(false),
+                BufsetReceiver::Slot,
             )?;
             self.web_idx = base + n;
             self.store_vstack_bytes_pair(s as usize)?;
@@ -692,8 +678,7 @@ impl<'a> Lower<'a> {
             }
             let s = self.list_slot_of_bytes(receiver, Bytecode::BUFSET, policy)?;
             let base = self.web_idx;
-            self.web_idx = base + 3; // src's home (+3); ost is event-free
-            self.emit_bufset(s, ost, src, policy)?;
+            self.emit_bufset(s, ost, src, Some(base), policy)?;
             self.web_idx = base + 5;
             self.store_vstack_bytes_pair(s as usize)?;
             return Ok(());
@@ -703,7 +688,7 @@ impl<'a> Lower<'a> {
             .map_err(sys::err)?;
         use Bytecode::*;
         match op {
-            IRLIST | IRBLOCK | IRBLOCKR => {
+            IRLIST | IRLISTR | IRBLOCK | IRBLOCKR => {
                 let arr = node
                     .as_array()
                     .ok_or_else(|| sys::err("rv64 lower: block node shape unexpected"))?;
@@ -714,7 +699,7 @@ impl<'a> Lower<'a> {
                 if let Some((wire, size, addrs, bools)) = decode_guard_block_parts(node, policy) {
                     return self.emit_decode_guard_block(wire, size, &addrs, &bools, policy);
                 }
-                let keep_last = keep && matches!(op, IRBLOCKR | IRLIST);
+                let keep_last = keep && matches!(op, IRBLOCKR | IRLISTR);
                 let last = arr.subs.len().saturating_sub(1);
                 let mut i = 0usize;
                 while i < arr.subs.len() {
@@ -771,7 +756,7 @@ impl<'a> Lower<'a> {
                         // skip the rest of the swallowed subtree counts
                         self.web_idx += arr.subs[i..i + consumed]
                             .iter()
-                            .map(|n| stmt_walk_count(&**n))
+                            .map(|n| stmt_walk_count(&**n, policy))
                             .sum::<usize>();
                         i += consumed;
                         continue;
@@ -782,8 +767,8 @@ impl<'a> Lower<'a> {
                     // drop check below is bypassed: the fused emission is
                     // vstack-balanced, and plan refuses kept-tail pairs).
                     if let Some(ins) = self.pair_sibling(&arr.subs, i) {
-                        self.web_idx +=
-                            stmt_walk_count(&*arr.subs[i]) + stmt_walk_count(&*arr.subs[i + 1]);
+                        self.web_idx += stmt_walk_count(&*arr.subs[i], policy)
+                            + stmt_walk_count(&*arr.subs[i + 1], policy);
                         self.emit_pair(&*arr.subs[i], ins, policy)?;
                         i += 2;
                         continue;
@@ -816,14 +801,14 @@ impl<'a> Lower<'a> {
                         i += span;
                         continue;
                     }
-                    let k = keep_last && i == last && n.hasretval();
+                    let k = keep_last && i == last && n.return_value();
                     self.stmt_one(&**n, k, policy)?;
                     // an eliminated pure dead statement pushed nothing —
                     // there is no value here to drop. (Without the skip this
                     // pop underflowed the vstack: the default arm pops its
                     // own result, so ANY value statement inside a block
                     // rejected the body with a pop-without-push depth error.)
-                    if n.hasretval() && !k && !self.is_pure_dead_value(&**n, policy) {
+                    if n.return_value() && !k && !self.is_pure_dead_value(&**n, policy) {
                         let ty = node_res_ty(&**n, self.slot, policy)?;
                         match ty {
                             Ty::Int => {
@@ -854,7 +839,8 @@ impl<'a> Lower<'a> {
                 // `if <cmp> { slot = <operand> }` fuses to max/min
                 if self.try_maxmin_update(node, policy)? {
                     // the arm + else subtree mirror-counts were consumed
-                    self.web_idx += stmt_walk_count(&*n.suby) + stmt_walk_count(&*n.subz);
+                    self.web_idx +=
+                        stmt_walk_count(&*n.suby, policy) + stmt_walk_count(&*n.subz, policy);
                     return Ok(());
                 }
                 // An else arm that emits no bytes makes the then-arm's
@@ -1237,7 +1223,7 @@ impl<'a> Lower<'a> {
                 }
                 // value-position node in statement position: eval and drop
                 self.eval(node, policy)?;
-                if node.hasretval() {
+                if node.return_value() {
                     let ty = node_res_ty(node, self.slot, policy)?;
                     match ty {
                         Ty::Int => {
@@ -1676,8 +1662,7 @@ impl<'a> Lower<'a> {
         } else if let Some(r) = self.bank_int(idx) {
             // plain int literals (no cast wrapper — the cast arm
             // keeps its range checks) load directly into the bank reg
-            if is_plain_int_literal(src) {
-                let k = int_literal(src, policy).unwrap();
+            if let Some(k) = plain_int_literal(src) {
                 self.kill_fwd_reg(r);
                 if self.store_is_dead(idx) {
                     // C13 (impl/cse-dse-bank): the timeline proves no
@@ -1831,14 +1816,8 @@ impl<'a> Lower<'a> {
     ///   admitted. On any shape or type doubt this returns false and the
     ///   eager path lowers the node exactly as before.
     ///
-    /// Fold a paren-group-wrapped literal cast chain to its u128 value,
-    /// mirroring `ir_literal_value`'s CU* cast rules (out-of-range → None:
-    /// the eager path's compile-time reject stays reachable). Needed because
-    /// `ir_literal_value` itself does not see through IRNodeWrapOne.
+    /// Fold a literal cast chain only when every cast is in range.
     fn dead_cast_value(&self, node: &FitIR, policy: &chain_policy::ChainPolicy) -> Option<u128> {
-        if let Some(w) = node.as_wrap_one() {
-            return self.dead_cast_value(&*w.node, policy);
-        }
         if let Ok(Some(v)) = crate::lang::ir_literal_value(node, policy) {
             return v.extract_u128().ok().filter(|n| *n <= u64::MAX as u128);
         }
@@ -1862,9 +1841,6 @@ impl<'a> Lower<'a> {
         node: &FitIR,
         policy: &chain_policy::ChainPolicy,
     ) -> bool {
-        if let Some(w) = node.as_wrap_one() {
-            return self.is_pure_dead_value(&*w.node, policy);
-        }
         let op = match Bytecode::try_from_u8(node.bytecode()) {
             Ok(o) => o,
             Err(_) => return false,

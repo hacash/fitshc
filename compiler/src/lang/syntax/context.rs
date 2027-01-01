@@ -7,14 +7,9 @@ enum SequenceClose {
     Partition(char),
 }
 
-#[derive(Clone, Copy)]
-enum SequenceMode {
-    Values,
-    Statements { keep_retval: bool },
-}
-
 enum ResolvedSymbol {
-    Slot { idx: u8, state: SlotState },
+    Slot { idx: u8, mutable: bool },
+    Bind(Rc<BindExpr>),
     Expr(Box<FitIR>),
 }
 
@@ -54,7 +49,7 @@ impl Syntax {
     }
 
     pub(super) fn build_irlist(subs: Vec<Box<FitIR>>) -> Ret<IRNodeArray> {
-        IRNodeArray::from_vec(subs, Bytecode::IRLIST)
+        IRNodeArray::from_vec(subs, Bytecode::IRLISTR)
     }
 
     pub(super) fn build_list_node(&mut self, mut subs: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> {
@@ -65,13 +60,13 @@ impl Syntax {
         }
         subs.push(push_num(len as u128));
         subs.push(push_inst(PACKLIST));
-        Ok(crate::ir::boxed(Self::build_irlist(subs)?))
+        Ok(draft::boxed(Self::build_irlist(subs)?))
     }
 
     pub(super) fn build_param_prelude(params: usize, allow_zero: bool) -> Ret<Box<FitIR>> {
         use Bytecode::*;
         match params {
-            0 if allow_zero => Ok(push_inst_noret(POP)),
+            0 if allow_zero => Ok(push_inst(POP)),
             1 => Ok(push_single_p1(PUT, 0, push_inst(ROLL0))),
             2.. => Ok(push_double(UNPACK, ROLL0, P0)),
             _ => fail!("at least one param required"),
@@ -109,17 +104,7 @@ impl Syntax {
         name.trim_start_matches('$').parse::<u8>().ok()
     }
 
-    fn slot_meta(&self, idx: u8) -> Ret<SlotState> {
-        if let Some(state) = self.slots.get(&idx) {
-            return Ok(*state);
-        }
-        // Decompiled source without source-map metadata can refer to raw `$n` slots.
-        // Those slots may appear without an explicit local declaration and must stay writable.
-        let _ = idx;
-        Ok(SlotState { mutable: true })
-    }
-
-    pub(super) fn bind_slot(&mut self, name: String, idx: u8, kind: SlotKind) -> Ret<Box<FitIR>> {
+    pub(super) fn bind_slot(&mut self, name: String, idx: u8, kind: SlotKind) -> Rerr {
         self.reserve_slot(idx)?;
         if idx >= self.local_alloc {
             if idx == u8::MAX {
@@ -132,13 +117,19 @@ impl Syntax {
         if self.local_alloc > self.local_max {
             self.local_max = self.local_alloc;
         }
-        self.register_slot_symbol(name.clone(), idx)?;
-        self.slots.insert(
+        self.name_reserved_slot(name, idx, kind)
+    }
+
+    /// Attach a source name only after the allocation is visible. Inline
+    /// arguments have already reserved their slots in the caller.
+    pub(super) fn name_reserved_slot(&mut self, name: String, idx: u8, kind: SlotKind) -> Rerr {
+        debug_assert!(self.slot_used.contains(&idx) && idx < self.local_alloc);
+        let slot = Rc::new(SlotState {
             idx,
-            SlotState {
-                mutable: !matches!(kind, SlotKind::Let),
-            },
-        );
+            mutable: !matches!(kind, SlotKind::Let),
+        });
+        self.register_bind_symbol(name.clone(), SymbolEntry::Slot(slot.clone()))?;
+        self.slots.insert(idx, slot);
         self.emit.source_map.register_slot(idx, name.clone())?;
         // record the binding in the innermost open block scope so the
         // block exit rolls it back (index freed, name out of scope). Only
@@ -147,24 +138,14 @@ impl Syntax {
         if let Some(scope) = self.scopes.last_mut() {
             scope.bound.push((name, idx));
         }
-        Ok(push_empty())
-    }
-
-    pub(super) fn bind_slot_with_value(
-        &mut self,
-        name: String,
-        idx: Option<u8>,
-        value: Box<FitIR>,
-        kind: SlotKind,
-    ) -> Ret<Box<FitIR>> {
-        self.bind_slot_with_value_pinned(name, idx, value, kind, None)
+        Ok(())
     }
 
     pub(super) fn bind_slot_with_value_pinned(
         &mut self,
         name: String,
         idx: Option<u8>,
-        value: Box<FitIR>,
+        mut value: Box<FitIR>,
         kind: SlotKind,
         pinned: Option<crate::ir::L1Ty>,
     ) -> Ret<Box<FitIR>> {
@@ -194,6 +175,12 @@ impl Syntax {
         // `tuple`, represented as `L1Ty::Dynamic`) stay unpinned & Dynamic.
         if let Some(target) = pinned {
             if target.is_known() {
+                // A raw container literal has no element schema of its own.
+                // Preserve the declared shape for a later source replay,
+                // without turning this into an explicit decoding cast.
+                if target.is_container() || matches!(target, L1Ty::Struct(_) | L1Ty::RefStruct(_)) {
+                    value = draft::boxed(Convert::local(value, target.clone()));
+                }
                 self.set_slot_pinned(idx, target.clone());
                 self.set_slot_ty(idx, target);
             } else {
@@ -250,17 +237,6 @@ impl Syntax {
         )))
     }
 
-    fn register_slot_symbol(&mut self, name: String, idx: u8) -> Rerr {
-        if self.symbols.contains_key(&name) {
-            return Err(self.err_here(format!(
-                "symbol '{}' already bound; hint: rename the variable or drop the earlier binding",
-                name
-            )));
-        }
-        self.symbols.insert(name, SymbolEntry::Slot(idx));
-        Ok(())
-    }
-
     pub(super) fn register_bind_symbol(&mut self, name: String, entry: SymbolEntry) -> Rerr {
         if self.symbols.contains_key(&name) {
             return Err(self.err_here(format!(
@@ -277,7 +253,7 @@ impl Syntax {
     }
 
     pub(super) fn bind_macro(&mut self, name: String, node: Box<FitIR>) -> Rerr {
-        self.register_bind_symbol(name, SymbolEntry::Bind(node))
+        self.register_bind_symbol(name, SymbolEntry::Bind(Rc::new(BindExpr::Closed(node))))
     }
 
     pub(super) fn reserve_slot(&mut self, idx: u8) -> Rerr {
@@ -289,42 +265,37 @@ impl Syntax {
     }
 
     fn resolve_symbol(&mut self, name: &str) -> Ret<ResolvedSymbol> {
+        // Physical $n names remain directly writable, including declarations
+        // omitted by a decompiler with no source map.
         if let Some(idx) = Self::parse_slot_alias(name) {
-            return Ok(ResolvedSymbol::Slot {
-                idx,
-                state: SlotState { mutable: true },
-            });
+            return Ok(ResolvedSymbol::Slot { idx, mutable: true });
         }
         match self.symbols.get(name) {
-            Some(SymbolEntry::Slot(idx)) => Ok(ResolvedSymbol::Slot {
-                idx: *idx,
-                state: self.slot_meta(*idx)?,
-            }),
-            Some(SymbolEntry::Bind(node)) => Ok(ResolvedSymbol::Expr(node.clone())),
+            Some(SymbolEntry::Slot(slot)) => {
+                if !self
+                    .slots
+                    .get(&slot.idx)
+                    .is_some_and(|live| Rc::ptr_eq(live, slot))
+                {
+                    return Err(
+                        self.err_here(format!("bind refers to local '{name}' outside its scope"))
+                    );
+                }
+                Ok(ResolvedSymbol::Slot {
+                    idx: slot.idx,
+                    mutable: slot.mutable,
+                })
+            }
+            Some(SymbolEntry::Bind(binding)) => Ok(ResolvedSymbol::Bind(binding.clone())),
             Some(SymbolEntry::Const(node)) => {
-                // A CONST reference rides the
-                // read-only-variable marker: byte-transparent at emission, but
-                // the constant-folder treats it as a non-fold participant
-                // (plan §C8 task 1: folding happens between bare literals
-                // only) and the emitter reads each marker as one value-slot
-                // region. One marker per reference — hence the clone + wrap
-                // HERE, the single resolution point for every body position
-                // (value positions, spliced inline bodies via the unit_scope
-                // symbol swap — they all resolve through this match).
-                // A `bind` macro splice (arm above) stays raw: it is a
-                // parse-time alias, not a constant.
-                // the marker carries the slot name
-                // (region labeling) and THIS resolution is the front-end
-                // reference-count point — one tally per resolution in this body.
-                let name_arc: std::sync::Arc<str> = std::sync::Arc::from(name);
-                self.emit.references.note(name);
-                Ok(ResolvedSymbol::Expr(crate::ir::boxed(
-                    crate::ir::IRNodeConstRef {
-                        span: self.cursor.consumed_name_span(name),
-                        node: node.clone(),
-                        name: name_arc,
-                    },
-                )))
+                // Prevent folding a named value into a literal. Finalization
+                // counts surviving uses, including every cloned bind expression.
+                let name_arc = std::sync::Arc::from(name);
+                Ok(ResolvedSymbol::Expr(draft::boxed(draft::IRNodeConstRef {
+                    span: self.cursor.consumed_name_span(name),
+                    node: node.clone(),
+                    name: name_arc,
+                })))
             }
             // A unit function in a value position is a
             // type-position error — functions have no value; call the name
@@ -337,17 +308,47 @@ impl Syntax {
         }
     }
 
-    pub(super) fn link_symbol(&mut self, name: &str) -> Ret<Box<FitIR>> {
+    pub(super) fn link_symbol(
+        &mut self,
+        name: &str,
+        policy: &chain_policy::ChainPolicy,
+    ) -> Ret<Box<FitIR>> {
         match self.resolve_symbol(name)? {
-            ResolvedSymbol::Slot { idx, .. } => Ok(push_local_get(idx, name.to_string())),
+            ResolvedSymbol::Slot { idx, .. } => Ok(draft::with_read_type(
+                push_local_get(idx, name.to_string()),
+                self.slot_ty(idx),
+            )),
             ResolvedSymbol::Expr(node) => Ok(node),
+            ResolvedSymbol::Bind(binding) => match &*binding {
+                BindExpr::Closed(node) => Ok(node.clone()),
+                BindExpr::Template {
+                    cursor,
+                    symbols,
+                    libs,
+                } => {
+                    // Lexical names belong to the definition. Temporary slots,
+                    // operand types and exit context belong to this occurrence.
+                    let caller = std::mem::replace(&mut self.cursor, cursor.clone());
+                    let outer = std::mem::replace(&mut self.symbols, symbols.clone());
+                    let outer_libs = std::mem::replace(&mut self.libs, libs.clone());
+                    let result = self.with_cond_block_ctx(false, |s| {
+                        s.with_ternary_true_branch(false, |s| s.parse_required_item(policy))
+                    });
+                    self.symbols = outer;
+                    self.cursor = caller;
+                    self.libs = outer_libs;
+                    result
+                }
+            },
         }
     }
 
     fn resolve_lvalue_slot(&mut self, name: &str) -> Ret<(u8, bool)> {
         match self.resolve_symbol(name)? {
-            ResolvedSymbol::Slot { idx, state } => Ok((idx, state.mutable)),
-            ResolvedSymbol::Expr(_) => fail!("cannot assign to non-slot symbol '{}'", name),
+            ResolvedSymbol::Slot { idx, mutable } => Ok((idx, mutable)),
+            ResolvedSymbol::Expr(_) | ResolvedSymbol::Bind(_) => {
+                fail!("cannot assign to non-slot symbol '{}'", name)
+            }
         }
     }
 
@@ -463,9 +464,10 @@ impl Syntax {
             }
         }
         self.emit.source_map.mark_slot_mutated(idx);
-        Ok(boxed(Compound {
-            op: op.bytecode(),
-            kind: CompoundKind::Local { slot: idx, value },
+        Ok(boxed(LocalUpdate {
+            op,
+            slot: idx,
+            value,
         }))
     }
 
@@ -491,6 +493,16 @@ impl Syntax {
             );
         }
         self.libs.insert(name.clone(), (idx, addr));
+        // Replaying a validated template reintroduces its library in the
+        // captured environment. The function-wide map already contains it.
+        if self
+            .emit
+            .source_map
+            .lib(idx)
+            .is_some_and(|l| l.name == name && l.address == addr)
+        {
+            return Ok(());
+        }
         self.emit.source_map.register_lib(idx, name, addr)?;
         Ok(())
     }
@@ -502,80 +514,58 @@ impl Syntax {
             .ok_or_else(|| sys::errf!("no lib binding '{}' found", name))
     }
 
-    fn sequence_expect_retval(mode: SequenceMode) -> bool {
-        match mode {
-            SequenceMode::Values => true,
-            SequenceMode::Statements { keep_retval } => keep_retval,
+    /// A closing delimiter belongs to this container. A mismatched one is
+    /// an error here, before a nested parse can consume another token.
+    fn sequence_done(&mut self, close: SequenceClose, err_msg: &'static str) -> Ret<bool> {
+        self.cursor.skip_soft_separators();
+        match close {
+            SequenceClose::TopLevel => Ok(self.cursor.at_end()),
+            SequenceClose::Partition(part) => match self.cursor.peek() {
+                Some(Token::Partition(got)) if *got == part => {
+                    self.cursor.next()?;
+                    Ok(true)
+                }
+                Some(Token::Partition('}' | ')' | ']')) | None => fail!("{}", err_msg),
+                Some(_) => Ok(false),
+            },
         }
     }
 
     fn parse_sequence(
         &mut self,
         close: SequenceClose,
-        mode: SequenceMode,
+        keep_retval: bool,
         err_msg: &'static str,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<Vec<Box<FitIR>>> {
         self.with_ternary_true_branch(false, |s| {
-            s.with_expect_retval(Self::sequence_expect_retval(mode), |s| {
+            s.with_expect_retval(keep_retval, |s| {
                 let mut items = Vec::new();
                 let mut terminated = false;
-                loop {
-                    // Optional soft separators: comma and normalized semicolon.
-                    // They only terminate/separate expressions/statements, and carry no count semantics.
-                    s.cursor.skip_soft_separators();
-                    match close {
-                        SequenceClose::TopLevel => {
-                            if s.cursor.at_end() {
-                                break;
-                            }
-                        }
-                        SequenceClose::Partition(part) => match s.cursor.peek() {
-                            Some(Token::Partition(got)) if *got == part => {
-                                s.cursor.next()?;
-                                break;
-                            }
-                            Some(Token::Partition('}' | ')' | ']')) => {
-                                return fail!("{}", err_msg);
-                            }
-                            Some(_) => {}
-                            None => return fail!("{}", err_msg),
-                        },
+                while !s.sequence_done(close, err_msg)? {
+                    if s.try_skip_redundant_terminal_end(terminated) {
+                        continue;
                     }
-                    match mode {
-                        SequenceMode::Values => {
-                            let item = s.parse_item_or_error(err_msg, policy)?;
-                            item.checkretval()?;
-                            items.push(item);
-                        }
-                        SequenceMode::Statements { .. } => {
-                            if s.try_skip_redundant_terminal_end(terminated) {
-                                continue;
-                            }
-                            if terminated {
-                                return Err(s.err_here("unreachable code after terminal statement"));
-                            }
-                            let item = s.parse_item_or_error(err_msg, policy)?;
-                            // inside a spliced body a fully-returning
-                            // if-else expression terminates the sequence like
-                            // RET does in an ordinary body.
-                            terminated = Self::is_strong_terminator(&*item)
-                                || (s.mode.in_splice && super::splice::splice_terminates(&*item));
-                            // C2/G7 follow-up: remember whether this item was a
-                            // raw `bytecode { .. }` body. Such a body carries
-                            // the author's own exit opcodes, so a declared-return
-                            // function ending on it is not a fall-through (the
-                            // appended `end` stays for byte stability).
-                            s.last_stmt_raw_bytecode = item.as_bytecodes().is_some();
-                            if item.as_empty().is_none() {
-                                items.push(item);
-                            }
-                        }
+                    if terminated {
+                        return Err(s.err_here("unreachable code after terminal statement"));
                     }
+                    let Some(item) = s.parse_item(policy)? else {
+                        // A binding without an initializer emits no instruction.
+                        s.last_stmt_raw_bytecode = false;
+                        continue;
+                    };
+                    terminated = Exits::terminates(&item);
+                    // C2/G7 follow-up: remember whether this item was a
+                    // raw `bytecode { .. }` body. Such a body carries
+                    // the author's own exit opcodes, so a declared-return
+                    // function ending on it is not a fall-through (the
+                    // appended `end` stays for byte stability).
+                    s.last_stmt_raw_bytecode = item.as_bytecodes().is_some();
+                    items.push(item);
                 }
-                if let SequenceMode::Statements { keep_retval: true } = mode {
+                if keep_retval {
                     match items.last() {
-                        Some(last) if last.hasretval() => {}
+                        Some(last) if last.return_value() => {}
                         Some(_) => return Err(s.err_here("block expression must return a value")),
                         None => return Err(s.err_here("block expression cannot be empty")),
                     }
@@ -591,7 +581,7 @@ impl Syntax {
     ) -> Ret<Vec<Box<FitIR>>> {
         self.parse_sequence(
             SequenceClose::TopLevel,
-            SequenceMode::Statements { keep_retval: false },
+            false,
             "top-level format invalid",
             policy,
         )
@@ -605,12 +595,7 @@ impl Syntax {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<Vec<Box<FitIR>>> {
         self.cursor.expect_partition(open, err_msg)?;
-        self.parse_sequence(
-            SequenceClose::Partition(close),
-            SequenceMode::Values,
-            err_msg,
-            policy,
-        )
+        self.parse_opened_value_container(close, err_msg, policy)
     }
 
     pub(super) fn parse_opened_value_container(
@@ -619,12 +604,30 @@ impl Syntax {
         err_msg: &'static str,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<Vec<Box<FitIR>>> {
-        self.parse_sequence(
-            SequenceClose::Partition(close),
-            SequenceMode::Values,
-            err_msg,
-            policy,
-        )
+        self.parse_opened_values(close, err_msg, policy, |_, _, _, arg| Ok(arg))
+    }
+
+    /// Consume each expression before parsing its successor. In an inline
+    /// call the current result must survive all later argument evaluations.
+    pub(super) fn parse_opened_values<T>(
+        &mut self,
+        close: char,
+        err_msg: &'static str,
+        policy: &chain_policy::ChainPolicy,
+        mut consume: impl FnMut(&mut Self, usize, usize, Box<FitIR>) -> Ret<T>,
+    ) -> Ret<Vec<T>> {
+        self.with_ternary_true_branch(false, |s| {
+            s.with_expect_retval(true, |s| {
+                let mut items = Vec::new();
+                while !s.sequence_done(SequenceClose::Partition(close), err_msg)? {
+                    let start = s.cursor.pos();
+                    let item = s.parse_item_or_error(err_msg, policy)?;
+                    item.checkretval()?;
+                    items.push(consume(s, items.len(), start, item)?);
+                }
+                Ok(items)
+            })
+        })
     }
 
     pub(super) fn parse_key_value_container(
@@ -638,19 +641,7 @@ impl Syntax {
         self.with_ternary_true_branch(false, |s| {
             s.with_expect_retval(true, |s| {
                 let mut pairs = Vec::new();
-                loop {
-                    s.cursor.skip_soft_separators();
-                    match s.cursor.peek() {
-                        Some(Token::Partition(got)) if *got == close => {
-                            s.cursor.next()?;
-                            break;
-                        }
-                        Some(Token::Partition('}' | ')' | ']')) => {
-                            return fail!("{}", err_msg);
-                        }
-                        Some(_) => {}
-                        None => return fail!("{}", err_msg),
-                    }
+                while !s.sequence_done(SequenceClose::Partition(close), err_msg)? {
                     // A map key is an expression. The `:`
                     // after the key is this container's separator, never the
                     // library view-call separator, so the key parses with the
@@ -689,10 +680,11 @@ impl Syntax {
         self.with_block_scope(|s| {
             let subs = s.parse_sequence(
                 SequenceClose::Partition(close),
-                SequenceMode::Statements { keep_retval },
+                keep_retval,
                 "block format invalid",
                 policy,
             )?;
+            s.join_leaves(&subs, false);
             IRNodeArray::from_vec(
                 subs,
                 maybe!(keep_retval, Bytecode::IRBLOCKR, Bytecode::IRBLOCK),
@@ -724,24 +716,5 @@ impl Syntax {
             return false;
         }
         self.cursor.eat_keyword(KwTy::End)
-    }
-
-    pub(super) fn is_strong_terminator(node: &FitIR) -> bool {
-        use Bytecode::*;
-        if let Some(wrap) = node.as_wrap_one() {
-            return Self::is_strong_terminator(&*wrap.node);
-        }
-        let op: Bytecode = Bytecode::try_from_u8(node.bytecode()).expect("valid IR opcode");
-        match op {
-            RET | END | ERR | ABT | CODE_CALL => true,
-            IRBLOCK | IRBLOCKR | IRLIST => node
-                .as_array()
-                .and_then(|arr| arr.subs.last())
-                .is_some_and(|last| Self::is_strong_terminator(&**last)),
-            IRIF | IRIFR => node.as_triple().is_some_and(|ifn| {
-                Self::is_strong_terminator(&*ifn.suby) && Self::is_strong_terminator(&*ifn.subz)
-            }),
-            _ => false,
-        }
     }
 }

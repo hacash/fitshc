@@ -39,12 +39,8 @@ impl<'a> Lower<'a> {
     }
 
     pub(crate) fn eval(&mut self, node: &FitIR, policy: &chain_policy::ChainPolicy) -> Ret<()> {
-        // Named constants and struct annotations delegate the opcode
-        // but retain their own node shape. Inspect the actual push/cast.
-        let mut node = shape_view(node);
-        while let Some(w) = node.as_wrap_one() {
-            node = shape_view(&w.node);
-        }
+        // Inspect the concrete expansion of typed operations.
+        let node = shape_view(node);
         // A marked byte-assembly group root replaces the whole
         // subtree's lowering with one span-guarded wide load (doc 94).
         if let Some(FuseMark::Root { form, .. }) = self.fuse.get(&node_addr(node)) {
@@ -343,10 +339,7 @@ impl<'a> Lower<'a> {
                 // the runtime shadow's value — the interpreter's cast_bytes
                 // emits the CURRENT value's own width, which a plain
                 // assignment can narrow below the slot's static join
-                let mut view: &FitIR = &*sub.subx;
-                while let Some(wr) = view.as_wrap_one() {
-                    view = &*wr.node;
-                }
+                let view = &*sub.subx;
                 if let Some(idx) = slot_get_index(view, policy).filter(|&i| self.dyn_w_flag(i)) {
                     return self.emit_cbytes_dyn(idx);
                 }
@@ -965,12 +958,8 @@ impl<'a> Lower<'a> {
                     let (mb, me) = (self.nil_val(&*n.subx), self.nil_val(&*n.suby));
                     self.eval_int(&*n.subx, policy)?; // base
                     self.eval_int(&*n.suby, policy)?; // exp
-                    // family hardening (main-agent re-review: the
-                    // bounds check must PRECEDE the guard-index arithmetic —
-                    // deferred depth_err pushes can leave the stack short,
-                    // and a wrapped base would emit a guard reading a wrong
-                    // frame byte). Same checked_sub form as CLAMP.
-                    let pow_base = match self.vstack.len().checked_sub(2) {
+                    // Validate the whole group before computing tag offsets.
+                    let pow_base = match self.register_group_base(2) {
                         Some(b) => b,
                         None => {
                             return fail!(
@@ -1050,12 +1039,7 @@ impl<'a> Lower<'a> {
                     self.nil_val(&*n.suby),
                     self.nil_val(&*n.subz),
                 );
-                // family hardening: under a shrunken pool the
-                // deferred depth_err pushes leave the vstack short — bail
-                // with the depth reject the campaign retry keys on (the
-                // raw subtraction underflows in debug and wraps into a
-                // wild tag offset in release)
-                let base = match self.vstack.len().checked_sub(3) {
+                let base = match self.register_group_base(3) {
                     Some(b) => b,
                     None => {
                         return fail!(
@@ -1545,7 +1529,7 @@ impl<'a> Lower<'a> {
                 self.emit_slice(kind)?;
             }
             /* ---- value-position control: blocks and choose ---- */
-            IRLIST | IRBLOCK | IRBLOCKR => {
+            IRLIST | IRLISTR | IRBLOCK | IRBLOCKR => {
                 let arr = node
                     .as_array()
                     .ok_or_else(|| sys::err("rv64 lower: block node shape unexpected"))?;
@@ -1555,7 +1539,7 @@ impl<'a> Lower<'a> {
                 if let Some((wire, size, addrs, bools)) = decode_guard_block_parts(node, policy) {
                     return self.emit_decode_guard_block(wire, size, &addrs, &bools, policy);
                 }
-                let keep_last = matches!(op, IRBLOCKR | IRLIST);
+                let keep_last = matches!(op, IRBLOCKR | IRLISTR);
                 let last = arr.subs.len().saturating_sub(1);
                 let mut i = 0usize;
                 while i < arr.subs.len() {
@@ -1583,9 +1567,9 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                     let sub = &arr.subs[i];
-                    let k = keep_last && i == last && sub.hasretval();
+                    let k = keep_last && i == last && sub.return_value();
                     self.eval(&**sub, policy)?;
-                    if sub.hasretval() && !k {
+                    if sub.return_value() && !k {
                         // task 3: the pop count follows the value's ENTRY
                         // count — Bytes and u128 are two, everything else one
                         for _ in 0..self.value_entries(&**sub, policy)? {
@@ -1798,19 +1782,9 @@ impl<'a> Lower<'a> {
                 self.eval_int(&*n.subx, policy)?; // cond
                 self.eval(&*n.suby, policy)?; // yes
                 self.eval(&*n.subz, policy)?; // no
-                // the 8-value register pool may be exhausted
-                // mid-arm — push_vreg's depth_err deferral then leaves the
-                // vstack SHORT by design (emission continues so the final
-                // reject carries one clean diagnostic), and this direct
-                // index is the lowerer's only unchecked vstack read: on a
-                // shrunk stack it must bail out with the depth_err reject
-                // text instead of the release-profile wrapped-index OOB
-                // panic that killed whole mass runs (the campaign's
-                // "nesting exceeds" downsizing retry keys on the text).
+                // Both arms must have materialized their full result.
                 let cond_idx = self
-                    .vstack
-                    .len()
-                    .checked_sub(1 + 2 * vals)
+                    .register_group_base(1 + 2 * vals)
                     .and_then(|i| self.vstack.get(i).copied());
                 let c_reg = match cond_idx {
                     Some(l) => loc_reg(l),
@@ -2048,6 +2022,8 @@ impl<'a> Lower<'a> {
                 // variable index: Nil → 72 (extract_u32), ≥ 2³² → 72,
                 // ≥ len → 85 — in exactly that order (list.rs:36-40 reads
                 // through extract_u32 first)
+                let arena_cell = matches!(self.lists.kind.get(s), Some(ListKind::Arena { .. }))
+                    .then(|| self.capture_receiver(s, &n.suby));
                 self.eval_int(&*n.suby, policy)?;
                 let kd = self.vstack.len() - 1;
                 if self.nil_val(&*n.suby) {
@@ -2058,8 +2034,8 @@ impl<'a> Lower<'a> {
                 // descriptor (the shared header word). C2: a width-provable
                 // (≤ 32) index skips the dead 72 guard.
                 let fits32 = self.idx_below_2pow32(&*n.suby, policy);
-                if matches!(kind, ListKind::Arena { .. }) {
-                    self.emit_list_bounds_guards_arena(kr, s, fits32)?;
+                if let Some(cell) = arena_cell {
+                    self.emit_list_bounds_guards_arena(kr, cell, fits32)?;
                 } else {
                     self.emit_list_bounds_guards(kr, s, static_len, fits32)?;
                 }
@@ -2082,8 +2058,8 @@ impl<'a> Lower<'a> {
                     } else {
                         None
                     };
-                    if matches!(kind, ListKind::Arena { .. }) {
-                        self.emit_list_load_arena(r, r2, kr, s)?;
+                    if let Some(cell) = arena_cell {
+                        self.emit_list_load_arena(r, r2, kr, cell)?;
                     } else {
                         self.emit_list_load(r, r2, kr, s, rodata)?;
                     }
@@ -2146,6 +2122,8 @@ impl<'a> Lower<'a> {
                 // key extract_u32 first (Nil → 72, ≥ 2³² → 72 — even
                 // though an out-of-bounds key merely folds to false,
                 // list.rs:30-33 runs through extract_u32)
+                let arena_cell = matches!(self.lists.kind.get(s), Some(ListKind::Arena { .. }))
+                    .then(|| self.capture_receiver(s, &n.suby));
                 self.eval_int(&*n.suby, policy)?;
                 let kd = self.vstack.len() - 1;
                 if self.nil_val(&*n.suby) {
@@ -2181,7 +2159,7 @@ impl<'a> Lower<'a> {
                     }
                     // the length rides behind the descriptor
                     ListKind::Arena { .. } => {
-                        let cell = self.slot_offset(s as u8);
+                        let cell = arena_cell.expect("arena receiver");
                         self.asm.ld(sc1, S0, cell);
                         self.asm.ld(sc1, sc1, 0);
                         self.asm.r(0, sc1, kr, 3, r, 0b0110011);
@@ -2200,7 +2178,7 @@ impl<'a> Lower<'a> {
                     .as_triple()
                     .ok_or_else(|| sys::err("rv64 lower: bufset node shape unexpected"))?;
                 let s = self.list_slot_of_bytes(&*n.subx, op, policy)?;
-                return self.emit_bufset(s, &*n.suby, &*n.subz, policy);
+                return self.emit_bufset(s, &*n.suby, &*n.subz, None, policy);
             }
             ITEMCAT => {
                 let n = node

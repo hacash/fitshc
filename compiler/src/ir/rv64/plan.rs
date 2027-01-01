@@ -464,7 +464,7 @@ pub(crate) fn plan(
     ) -> Option<u64> {
         let view = shape_view(elem);
         if let Some(arr) = view.as_array()
-            && arr.inst == Bytecode::IRLIST
+            && arr.inst == Bytecode::IRLISTR
             && let Some(first) = arr.subs.first()
             && let Some(&(_, _, snb)) = pairs.packcat_root.get(&node_addr(fuse_unwrap(&**first)))
         {
@@ -725,23 +725,8 @@ pub(crate) fn plan(
         local_frame: usize,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
-        // Named constants and struct annotations delegate the opcode
-        // but retain their own node shape. Inspect the actual push/cast.
+        // Inspect the concrete expansion of typed operations.
         let node = shape_view(node);
-        if let Some(w) = node.as_wrap_one() {
-            return walk(
-                &*w.node,
-                slot,
-                seen,
-                needs_zero,
-                lst,
-                pairs,
-                conditional,
-                has_input,
-                local_frame,
-                policy,
-            );
-        }
         let op = Bytecode::try_from_u8(node.bytecode())
             .map_err(|e| format!("rv64 lower: {e}"))
             .map_err(sys::err)?;
@@ -996,7 +981,7 @@ pub(crate) fn plan(
             // lowering, so only the operand species is checked here. The
             // subtrees walk in evaluation order (RHS value first, then the
             // receiver read and the offset).
-            if let Some((value, receiver, ost, put_slot, _aop)) =
+            if let Some((value, receiver, ost, put_slot, _aop, _fw)) =
                 value_field_compound_stmt_parts(node)
             {
                 let ps = bytes_receiver_slot(receiver, slot, Bytecode::BUFSET, policy)?;
@@ -1135,7 +1120,7 @@ pub(crate) fn plan(
             // field bytes in place and stores the op result at the row
             // offset (item_get yields fresh copies — no row alias). The
             // subtrees walk in evaluation order (RHS value, index).
-            if let Some((value, coll, idx, off, _aop)) =
+            if let Some((value, coll, idx, off, _aop, fw)) =
                 item_field_compound_stmt_parts(node, policy)
                 && slot_get_index(coll, policy)
                     .filter(|&i| {
@@ -1166,7 +1151,12 @@ pub(crate) fn plan(
                 let ListKind::FrameBytes { nb, .. } = lst.kind[rs] else {
                     unreachable!("arm checked the FrameBytes kind")
                 };
-                if off >= nb {
+                if fw > 8 {
+                    return fail!(
+                        "rv64 lower: opcode BUFSET is outside the translatable kernel subset (compound read of a u128 field)"
+                    );
+                }
+                if off >= nb || u64::from(fw) > nb - off {
                     return fail!(
                         "rv64 lower: opcode BUFSET is outside the translatable kernel \
                          subset (the field offset {off} is outside the {nb}B element wire)"
@@ -1338,7 +1328,7 @@ pub(crate) fn plan(
         // still runs afterwards.
         let seq_arr = matches!(
             op,
-            Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+            Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
         ) && list_create_src(node, policy).is_none();
         if seq_arr {
             if let Some(arr) = node.as_array() {
@@ -1361,11 +1351,11 @@ pub(crate) fn plan(
                     )?;
                     return Ok(());
                 }
-                // a block keeps its tail value iff it is IRLIST/IRBLOCKR
+                // a block keeps its tail value iff it is IRLISTR/IRBLOCKR
                 // (the eval-position block arm mirrors this exactly: only
                 // those two ops keep; a pair at such a tail would have no
                 // value to keep — refused in walk_try_pair, M3 precedent)
-                let keep_tail = op != Bytecode::IRBLOCK;
+                let keep_tail = op.return_value();
                 walk_stmt_seq(
                     &arr.subs,
                     keep_tail,
@@ -2562,8 +2552,8 @@ pub(crate) fn plan(
                 // legality is decided by its consumer (the PUT arm above or
                 // the positional checks of the five admitted ops).
                 let is_packlist_wrapper =
-                    op == Bytecode::IRLIST && list_create_src(node, policy).is_some();
-                // Statement blocks (IRLIST/IRBLOCK/IRBLOCKR) DROP their
+                    op == Bytecode::IRLISTR && list_create_src(node, policy).is_some();
+                // Statement blocks (IRLIST/IRLISTR/IRBLOCK/IRBLOCKR) DROP their
                 // children's values — an append/clear/item-set there is the
                 // admitted mutation statement form, its list result is not
                 // consumed by the block. Every other list-valued child of a
@@ -2571,7 +2561,7 @@ pub(crate) fn plan(
                 // and target-unreachable).
                 let is_block = matches!(
                     op,
-                    Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+                    Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
                 );
                 if !is_packlist_wrapper {
                     for c in children(node) {
@@ -2601,27 +2591,6 @@ pub(crate) fn plan(
                                                 | Bytecode::KEYS
                                                 | Bytecode::VALUES
                                         )
-                                    })
-                                    .unwrap_or(false);
-                                // unwrap WrapOne first
-                                let wrapped = c
-                                    .as_wrap_one()
-                                    .map(|w| {
-                                        Bytecode::try_from_u8(w.node.bytecode())
-                                            .map(|o| {
-                                                matches!(
-                                                    o,
-                                                    Bytecode::APPEND
-                                                        | Bytecode::CLEAR
-                                                        | Bytecode::ITEMSET
-                                                        | Bytecode::INSERT
-                                                        | Bytecode::REMOVE
-                                                        | Bytecode::MERGE
-                                                        | Bytecode::KEYS
-                                                        | Bytecode::VALUES
-                                                )
-                                            })
-                                            .unwrap_or(false)
                                     })
                                     .unwrap_or(false);
                                 // a list-arm CHOOSE dropped as a statement
@@ -2654,7 +2623,7 @@ pub(crate) fn plan(
                                     // fold, the value is no container
                                     // escape
                                     || pairs.packcat_skip.contains(&node_addr(cu));
-                                compound || cop || wrapped || marked || choose_drop
+                                compound || cop || marked || choose_drop
                             };
                             if dropped_mutation {
                                 continue;
@@ -2897,7 +2866,7 @@ pub(crate) fn plan(
         }
         let static_wire_len = wire_acc.filter(|w| *w > 0);
         let _ = keep_tail; // a kept tail is fine — the fold IS the value
-        // the marks key on the post-WRAP view (the same view the emit
+        // the marks key on the view (the same view the emit
         // dispatch consults — the pair_root discipline). The count /
         // PACKLIST / ITEMCAT marker subs are all Skip-marked: the block
         // escape check sees the raw PACKLIST leaf as a list-valued child
@@ -2937,7 +2906,7 @@ pub(crate) fn plan(
         if i + 1 >= subs.len() {
             return Ok(None);
         }
-        // post-WRAP shapes (the statement dispatch sees the same nodes)
+        // shapes (the statement dispatch sees the same nodes)
         let rm = fuse_unwrap(&*subs[i]);
         let ins = fuse_unwrap(&*subs[i + 1]);
         if !matches!(Bytecode::try_from_u8(rm.bytecode()), Ok(Bytecode::REMOVE))

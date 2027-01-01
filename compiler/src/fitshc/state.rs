@@ -124,6 +124,10 @@ pub struct ParseState {
     /// declaration the range of the declaration itself). None without
     /// spans or before the target is reached.
     pub only_fn_lines: Option<(u32, u32)>,
+    /// Requested only for a source language view. Render the checked body
+    /// while its FitIR, source map and unit declarations are still together.
+    pub(super) only_fn_body_indent: Option<String>,
+    pub(super) only_fn_source_body: Option<String>,
     /// which artifact this parse builds. The token stream arriving here
     /// is already stripped for that flavor (`debug_flavor::strip_for_flavor`);
     /// externally supplied body texts (`.fi` files) are raw, so they are
@@ -377,6 +381,18 @@ pub(crate) fn span_pos_prefix(span: TokenSpan, files: &[String], file: Option<&s
 }
 
 impl ParseState {
+    /// Project a fully reconciled body onto the constants actually injected
+    /// at this declaration. Function-local literals still have source origins,
+    /// but cannot be overridden through a contract or script binding.
+    pub(super) fn burn_references(
+        &self,
+        mut record: crate::ir::C9BodyRecord,
+    ) -> crate::ir::C9BodyRecord {
+        let injected: HashSet<_> = self.consts.iter().map(|(name, _)| name.as_str()).collect();
+        record.retain_constants(|name| injected.contains(name));
+        record
+    }
+
     /// unit bucketing: flush the FINISHED block's `library` / `inherit`
     /// tables into the per-unit sidecars under its unit's name. Called at
     /// each block's completion — the ONE site where the finishing block's
@@ -690,6 +706,8 @@ impl ParseState {
             call_table: Default::default(),
             only_fn: None,
             only_fn_lines: None,
+            only_fn_body_indent: None,
+            only_fn_source_body: None,
             flavor: super::debug_flavor::Flavor::Debug,
             external_body_markers: false,
             unit_fns: Vec::new(),

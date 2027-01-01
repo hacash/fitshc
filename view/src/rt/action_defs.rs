@@ -38,7 +38,7 @@ pub const ACTION_ENV_DEFS: [ActDefTy; 5] = bindings!(
     TX_BLOB_NUM,
 );
 
-pub const ACTION_VIEW_DEFS: [ActDefTy; 21] = bindings!(
+pub const ACTION_VIEW_DEFS: [ActDefTy; 20] = bindings!(
     ACTVIEW,
     BALANCE_COIN,
     BALANCE_ASSET,
@@ -51,7 +51,6 @@ pub const ACTION_VIEW_DEFS: [ActDefTy; 21] = bindings!(
     SIGSET_AT_LEAST,
     HACD_INSC_NUM,
     HACD_INSC_GET,
-    HACD_NAME_LIST,
     HACD_OWNER_ADDRS,
     HACD_SMELT,
     HACD_NUMBER_BATCH,

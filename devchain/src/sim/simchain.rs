@@ -569,13 +569,11 @@ impl<S: Executable> SimChainFor<S> {
                     receipt.logs.clear();
                 }
                 // Rollback or transaction settlement can replace a VM error.
-                // Keep the VM observation only when its error remains primary.
+                // The standard transaction boundary hardens uncaught rejections.
+                // Match the same error after that conversion, keeping the original
+                // VM status and host details on the inner observation.
                 if stage == FailureStage::Transaction
-                    && measured
-                        .failure
-                        .as_ref()
-                        .map(|e| SimFailure::classify(FailureStage::Vm, e))
-                        == Some(SimFailure::classify(FailureStage::Vm, &err))
+                    && measured.failure.is_some_and(|e| e.into_fault() == err)
                 {
                     receipt.exit_obs = measured.exit;
                     stage = if receipt
@@ -745,7 +743,7 @@ impl<S: Executable> SimChainFor<S> {
             let mut state = CoreState::wrap(draft);
             let balance = state.balance(addr)?.unwrap_or_default();
             let balance = write_diamond_holdings(&mut state, addr, &owned, balance)?;
-            state.balance_set(addr, &balance.checked()?);
+            state.balance_set(addr, &balance.checked()?)?;
             Ok(())
         })
     }
@@ -759,7 +757,7 @@ impl<S: Executable> SimChainFor<S> {
             let mut state = CoreState::wrap(draft);
             let mut balance = state.balance(addr)?.unwrap_or_default();
             change(&mut balance)?;
-            state.balance_set(addr, &balance.checked()?);
+            state.balance_set(addr, &balance.checked()?)?;
             Ok(())
         })
     }

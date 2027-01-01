@@ -124,7 +124,7 @@
 //!   isqrt on the u64 value or the u128 (lo, hi) pair, result kept at the
 //!   operand's width; non-uint static types reject (the interpreter's
 //!   strict extract_u128 faults 72).
-//! * control: `IRLIST IRBLOCK IRBLOCKR IRIF IRIFR IRWHILE IRBREAK IRCONTINUE,
+//! * control: `IRLIST IRLISTR IRBLOCK IRBLOCKR IRIF IRIFR IRWHILE IRBREAK IRCONTINUE,
 //!   REQ AST ERR ABT RET END NOP`, plus the frame prelude `ALLOC`/`POP`.
 //! * rejected with a compile error: slots mixing u128 with narrower flows,
 //!   compo/address/nil
@@ -194,7 +194,7 @@
 pub(crate) use std::collections::{HashMap, HashSet};
 
 pub(crate) use super::{
-    FitAccess, FitIR, FitOps, IRNodeArray, IRNodeDouble, IRNodeParam1Double, IRNodeParam1Quad,
+    FitAccess, FitIR, IRNodeArray, IRNodeDouble, IRNodeParam1Double, IRNodeParam1Quad,
     IRNodeParam1Single, IRNodeParam1Triple, IRNodeSingle, IRNodeTriple,
 };
 pub(crate) use crate::calc::container::{self, CODE_BASE, CalcSegment};
@@ -392,6 +392,18 @@ pub fn lower_body_mode_arena_containers(
     .map(|(lo, _)| lo)
 }
 
+// Reject all non-local exits, even ones inside a typed input whose
+// expansion is not visited by the backend's pattern recognizers.
+fn check_exits(node: &FitIR) -> Ret<()> {
+    if matches!(node, FitIR::IRLEAVE { .. }) {
+        return fail!("rv64 lower: opcode IRLEAVE is outside the translatable kernel subset");
+    }
+    for child in node.inputs() {
+        check_exits(child)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn lower_body_mode_arena_impl(
     ir: &IRNodeArray,
     has_input: bool,
@@ -402,6 +414,9 @@ pub(crate) fn lower_body_mode_arena_impl(
     containers: bool,
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<(Rv64Lowered, Option<LowerDbg>)> {
+    for node in &ir.subs {
+        check_exits(node)?;
+    }
     let mut fp = plan(&ir.subs, has_input, heap_seg_max, containers, policy)?;
     // flow-sensitive may-Nil analysis (init flags + value tags +
     // consumer guards). Slots proven non-Nil everywhere get no machinery.
@@ -456,6 +471,12 @@ pub(crate) fn lower_body_mode_arena_impl(
     // branches exceed the ±4 KiB B-type range, redo the pass with those
     // sites in the jal-trampoline form. Lowering is deterministic, so the
     // per-site ids are stable; each pass only grows the set (converges).
+    // IR properties: stable across relaxation retries.
+    let mut timeline = WebWalk::new(&fp.slot);
+    timeline.xop_reads = true;
+    for n in &ir.subs {
+        timeline.walk_stmt(&**n, policy);
+    }
     // ---- ImcRemap promotion plan --------------------------------------
     // Probe pass: the exact peak expression depth D (the lowering is a
     // deterministic function of the body, so a dry run measures it). The
@@ -499,6 +520,9 @@ pub(crate) fn lower_body_mode_arena_impl(
             input_local,
             routine_gates,
         );
+        // Expression-local stores can forward values to later operands
+        // in this same expression. Probe those register needs as emitted.
+        probe.nested_write = timeline.nested_write.clone();
         probe.record_spans = true;
         probe.fuse = fuse.clone();
         probe.pair_root = fp.pair.root.clone();
@@ -647,12 +671,6 @@ pub(crate) fn lower_body_mode_arena_impl(
     // Dead-store / forwarding timeline from the web walk's event list: the
     // last statement index each slot is read at, and which slots are read
     // by while conditions (loop-carried — never store-eliminable). Static
-    // IR properties: stable across relaxation retries.
-    let mut timeline = WebWalk::new(&fp.slot);
-    timeline.xop_reads = true;
-    for n in &ir.subs {
-        timeline.walk_stmt(&**n, policy);
-    }
     let last_read: Vec<usize> = timeline
         .ev
         .iter()
@@ -691,6 +709,9 @@ pub(crate) fn lower_body_mode_arena_impl(
     // lockstep; enumerate-on-one would leave three raw indexes anyway.
     #[allow(clippy::needless_range_loop)]
     for s in 0..fp.slot.len() {
+        if timeline.nested_write[s] {
+            continue;
+        }
         let Some(evs) = timeline.ev.get(s) else {
             continue;
         };
@@ -749,6 +770,7 @@ pub(crate) fn lower_body_mode_arena_impl(
         lw.packcat_skip = fp.pair.packcat_skip.clone();
         lw.last_read = last_read.clone();
         lw.loop_carried = loop_carried.clone();
+        lw.nested_write = timeline.nested_write.clone();
         lw.read_idx = read_idx.clone();
         lw.while_spans = while_spans.clone();
         lw.zero_init_skip = zero_init_skip.clone();

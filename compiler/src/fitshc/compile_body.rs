@@ -15,13 +15,14 @@
 use super::state::MacroDef;
 use crate::FitIR;
 
-use crate::ir::{IRNodeArray, convert_ir_to_runtime_bytecode};
+use crate::ir::IRNodeArray;
 use crate::lang::Syntax;
 use crate::lang::syntax::{AssertMode, ParserEmit};
 use crate::rt::{KwTy, SourceMap, Token, TokenSpan, verify_bytecodes};
 use crate::value::ValueTy;
 use field::Address;
 use sys::Ret;
+use vmwire::rt::verify::VerifyEntryStack;
 
 /// Compiled code result - either IR codes or bytecodes
 pub enum CompiledCode {
@@ -182,6 +183,15 @@ pub(super) enum BodyEntry {
     MainCall,
 }
 
+impl BodyEntry {
+    fn stack(self) -> VerifyEntryStack {
+        match self {
+            Self::MainCall => VerifyEntryStack::Empty,
+            Self::Function => VerifyEntryStack::Argv,
+        }
+    }
+}
+
 /// Declaration-specific input to the common front end. None of the
 /// collections or flags implies a target or a different entry convention.
 #[derive(Default)]
@@ -246,10 +256,12 @@ impl BodyOptions<'_> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<CompiledBody> {
         if is_ircode {
+            let entry = self.entry.stack();
             let parsed = compile_body_with_macros(tokens, self, policy)?;
             let encoded = crate::ir::encode_body(&parsed.irnode)?;
             // The chain entry already verifies the complete runtime stream.
-            convert_ir_to_runtime_bytecode(&encoded).map_err(body_error)?;
+            hvm_codegen::convert_ir_to_runtime_bytecode_with_entry(&encoded, entry)
+                .map_err(body_error)?;
             Ok(CompiledBody {
                 parsed,
                 code: VerifiedCode(CompiledCode::IrCode(encoded)),
@@ -268,8 +280,10 @@ impl BodyOptions<'_> {
         tokens: Vec<Token>,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<BytecodeBody> {
+        let entry = self.entry.stack();
         let mut parsed = compile_body_with_macros(tokens, self, policy)?;
-        let (bytes, map) = crate::ir::emit_with_map(&parsed.irnode).map_err(body_error)?;
+        let (bytes, map) = crate::ir::emit_mapped(&parsed.irnode, &parsed.source_map, Some(entry))
+            .map_err(body_error)?;
         let (references, assertions) = parsed.references.finish(&bytes, map).map_err(body_error)?;
         parsed.references = references;
         verify_bytecodes(&bytes).map_err(body_error)?;
@@ -285,12 +299,13 @@ impl BodyOptions<'_> {
         tokens: Vec<Token>,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<ParserEmit> {
+        let entry = self.entry.stack();
         let body = compile_body_with_macros(tokens, self, policy)?;
         // Verification needs exact lengths, patched jump offsets and stack
         // effects. Keep that check, but never build a second target artifact,
         // record relocation sites, or collect traced code ranges for RV64.
         let vm = crate::ir::lower_body(&body.irnode).map_err(body_error)?;
-        hvm_codegen::verify_body(&vm).map_err(body_error)?;
+        hvm_codegen::verify_body_with_entry(&vm, entry).map_err(body_error)?;
         Ok(body)
     }
 }

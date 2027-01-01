@@ -11,11 +11,34 @@ pub enum PrintContext {
     Expr,
 }
 
+/// Declarations supplied again by the enclosing compilation unit when
+/// recompiling a function body. A standalone body has no such declarations.
+#[derive(Clone, Copy, Default)]
+pub struct BodyDeclarations<'a> {
+    /// None keeps the parameter prelude in the printed source. An empty
+    /// slice denotes a function whose implicit argument is consumed by POP.
+    pub parameters: Option<&'a [&'a str]>,
+    /// Names already declared in the enclosing unit, including constants
+    /// and library aliases. Synthetic declarations avoid these names.
+    pub external_names: &'a [&'a str],
+    /// The declaration environment may constrain packed call data. The
+    /// caller resolves targets, including library slots, in its own unit.
+    pub call_arity: Option<&'a dyn Fn(CallSpec) -> Option<usize>>,
+}
+
+impl BodyDeclarations<'_> {
+    fn contains_name(&self, name: &str) -> bool {
+        self.external_names.contains(&name)
+            || self.parameters.is_some_and(|params| params.contains(&name))
+    }
+}
+
 #[derive(Clone)]
 pub struct PrintOption<'a> {
     pub indent: &'a str,
     pub tab: usize,
     pub map: Option<&'a SourceMap>,
+    declarations: BodyDeclarations<'a>,
     /// When enabled, emits source-map-derived `lib ...` declarations as a prelude. Top-level
     /// printing only — inline printing must disable it to avoid injecting file-level declarations.
     pub emit_lib_prelude: bool,
@@ -70,6 +93,7 @@ impl<'a> PrintOption<'a> {
             indent,
             tab,
             map: None,
+            declarations: BodyDeclarations::default(),
             emit_lib_prelude: false,
             resolve_lib_alias: false,
             trim_root_block: false,
@@ -211,6 +235,25 @@ impl<'a> PrintOption<'a> {
         let mut pending = self.pending_consts.borrow_mut();
         if !pending.iter().any(|(n, _)| n == &name) {
             pending.push((name, value));
+        }
+    }
+
+    fn preserve_literal(&self, text: &str) -> String {
+        let mut pending = self.pending_consts.borrow_mut();
+        if let Some((name, _)) = pending.iter().find(|(_, value)| value == text) {
+            return name.clone();
+        }
+        let mut index = pending.len();
+        loop {
+            let name = format!("_ir_const_{index}");
+            if !self.declarations.contains_name(&name)
+                && !self.map.is_some_and(|m| m.contains_name(&name))
+                && !pending.iter().any(|(other, _)| other == &name)
+            {
+                pending.push((name.clone(), text.to_owned()));
+                return name;
+            }
+            index += 1;
         }
     }
 

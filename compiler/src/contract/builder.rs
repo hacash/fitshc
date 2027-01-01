@@ -5,7 +5,6 @@
 //! hand-written `new()`).
 
 use super::{ContractAbstCall, ContractSto, ContractUserFunc};
-use crate::ir::convert_ir_to_runtime_bytecode;
 use crate::lang::{Syntax, Tokenizer};
 use crate::rt::{AbstCall, CodeConf, CodeType, FuncArgvTypes, calc_func_sign, verify_bytecodes};
 use crate::value::{ContractAddress, ValueTy};
@@ -29,7 +28,10 @@ macro_rules! define_func_codes {
 
         pub fn ircode(self, ircodes: Vec<u8>) -> Ret<Self> {
             // ircodes should be raw block content (without IRBLOCK header)
-            convert_ir_to_runtime_bytecode(&ircodes)?;
+            hvm_codegen::convert_ir_to_runtime_bytecode_with_entry(
+                &ircodes,
+                vmwire::rt::verify::VerifyEntryStack::Argv,
+            )?;
             self.store_code(CodeType::IRNode, ircodes)
         }
 

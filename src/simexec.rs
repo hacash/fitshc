@@ -168,8 +168,9 @@ fn is_exec_revert(obs: &hvm::diag::ExitObservation) -> bool {
         ExitKind::Revert => true,
         ExitKind::Abort => false,
         ExitKind::Fault => {
+            // Preserve the legacy top-level trap flag. A returned value is
+            // diagnostic data, not evidence that the entry was recoverable.
             obs.trap.as_ref().is_some_and(|t| t.depth == 0)
-                || (obs.returned.is_some() && obs.chain.len() <= 1)
         }
     }
 }

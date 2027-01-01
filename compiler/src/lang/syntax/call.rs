@@ -65,8 +65,8 @@ impl Syntax {
         if id == "ir_leave" {
             let mut args =
                 self.parse_value_container('(', ')', "ir_leave arguments invalid", policy)?;
-            let depth = match args.first().map(Box::as_ref) {
-                Some(IR::Leaf(n))
+            let depth = match args.first().map(|n| n.view()) {
+                Some(IRView::Leaf(n))
                     if matches!(
                         n.inst,
                         Bytecode::P0 | Bytecode::P1 | Bytecode::P2 | Bytecode::P3
@@ -74,17 +74,18 @@ impl Syntax {
                 {
                     n.inst as u8 - Bytecode::P0 as u8
                 }
-                Some(IR::Param1(n)) if n.inst == Bytecode::PU8 => n.para,
+                Some(IRView::Param1(n)) if n.inst == Bytecode::PU8 => n.para,
                 _ => return Err(self.err_here("ir_leave requires an immediate u8 block depth")),
             };
             if args.len() > 2 {
                 return Err(self.err_here("ir_leave accepts only depth and an optional result"));
             }
             let value = if args.len() == 2 { args.pop() } else { None };
-            return Ok(FitIR::Leave { depth, value }.boxed());
+            self.record_leave(depth);
+            return Ok(FitIR::IRLEAVE { depth, value }.boxed());
         }
 
-        if let Some((inst, fin_id, argc, hrtv)) = parse_fin_func_spec(&id)? {
+        if let Some((inst, fin_id, argc)) = parse_fin_func_spec(&id)? {
             let argvs = self.parse_value_container('(', ')', "call argv format error", policy)?;
             if argvs.len() != argc {
                 return fail!(
@@ -93,7 +94,7 @@ impl Syntax {
                     argvs.len()
                 );
             }
-            return build_fin_ir_func(inst, fin_id, argvs, hrtv);
+            return build_fin_ir_func(inst, fin_id, argvs);
         }
 
         // the bare-name `tuple(..)` call form is retired —
@@ -110,7 +111,7 @@ impl Syntax {
             self.check_builtin_unique_param_types(&id, &argvs)?;
             // exact element/key checks and generic L1
             // return propagation (`T`/`V`/`List(T)`/`Map(K, V)`) for typed
-            // container builtins. Wrapping in `IRNodeTyped` when `container_ret`
+            // container builtins. Wrapping in `Convert` when `container_ret`
             // is `Some` takes precedence over M3-track's static `builtin_node_l1`
             // table (which handles bare containers and all other builtins).
             let container_ret = self.check_container_ir_func(&id, &argvs)?;
@@ -129,13 +130,16 @@ impl Syntax {
                     rs
                 );
             }
-            let node = build_ir_func(inst, pms, args, rs, argvs, &mut self.emit.references)?;
+            let node = build_ir_func(inst, pms, args, argvs)?;
+            if matches!(
+                inst,
+                Bytecode::GET | Bytecode::GET0 | Bytecode::GET1 | Bytecode::GET2 | Bytecode::GET3
+            ) {
+                let ty = self.l1_of(&node);
+                return Ok(draft::with_read_type(node, ty));
+            }
             if let Some(l1) = container_ret {
-                return Ok(crate::ir::boxed(IRNodeTyped::new(
-                    node.hasretval(),
-                    node,
-                    l1,
-                )));
+                return Ok(draft::boxed(Convert::new(node, l1)));
             }
             return Ok(node);
         }
@@ -159,7 +163,7 @@ impl Syntax {
                     concat_func_args(arg_nodes)?
                 }
             };
-            return Ok(push_single_p1_hr(true, Bytecode::NTFUNC, idx, argvs));
+            return Ok(push_single_p1(Bytecode::NTFUNC, idx, argvs));
         }
 
         if let Some((idx, native)) = NativeCtl::from_name(&id) {
@@ -173,7 +177,7 @@ impl Syntax {
                     num
                 );
             }
-            return Ok(push_single_p1_hr(true, Bytecode::NTCTL, idx, argvs));
+            return Ok(push_single_p1(Bytecode::NTCTL, idx, argvs));
         }
 
         if let Some((idx, _)) = NativeEnv::from_name(&id) {
@@ -181,8 +185,7 @@ impl Syntax {
             if num != 0 {
                 return fail!("native env '{}' takes no arguments but got {}", id, num);
             }
-            return Ok(crate::ir::boxed(IRNodeParam1 {
-                hrtv: true,
+            return Ok(draft::boxed(IRNodeParam1 {
                 inst: Bytecode::NTENV,
                 para: idx,
                 text: s!(""),
@@ -192,7 +195,6 @@ impl Syntax {
         if let Some(binding) = self.hosts.by_name(&id) {
             let inst = Bytecode::try_from_u8(binding.row.family).expect("sealed host family");
             let para = binding.row.id;
-            let hrtv = inst != Bytecode::ACTION;
             let arg_len = binding.source_arity;
             // F9.4 (GAP-7): args are kept as a list until after the lint so
             // bare-literal widths can be checked per position; the emitted
@@ -209,8 +211,7 @@ impl Syntax {
                 );
             }
             if inst.metadata().input == 0 {
-                return Ok(crate::ir::boxed(IRNodeParam1 {
-                    hrtv,
+                return Ok(draft::boxed(IRNodeParam1 {
                     inst,
                     para,
                     text: s!(""),
@@ -234,7 +235,7 @@ impl Syntax {
                     .collect()
             };
             let argvs = concat_func_args(arg_nodes)?;
-            return Ok(push_single_p1_hr(hrtv, inst, para, argvs));
+            return Ok(push_single_p1(inst, para, argvs));
         }
 
         // a `$`-prefixed call that survived macro expansion is a
@@ -487,11 +488,7 @@ impl Syntax {
             CallSpec::Splice { .. } => push_user_splice(call, argv)?,
         };
         if let Some(l1) = ret_l1 {
-            return Ok(crate::ir::boxed(IRNodeTyped::new(
-                node.hasretval(),
-                node,
-                l1,
-            )));
+            return Ok(draft::boxed(Convert::new(node, l1)));
         }
         Ok(node)
     }
@@ -499,27 +496,9 @@ impl Syntax {
     /// Look up the declared `FnShapeEntry` for any framed call target
     /// (`self`, `this`, `upper`, `super`, `lib`, `codecall`).
     fn resolve_call_sig_entry(&self, call: &CallSpec) -> Option<&crate::rt::FnShapeEntry> {
-        let hc = &self.injected.header_checks;
-        match call {
-            CallSpec::Invoke {
-                target, selector, ..
-            } => match target {
-                CallTarget::Self_ => hc.own_funcs.get(selector),
-                CallTarget::This | CallTarget::Upper => hc
-                    .own_funcs
-                    .get(selector)
-                    .or_else(|| hc.parent_declaring(*selector).map(|(_, e)| e)),
-                CallTarget::Super => hc.parent_declaring(*selector).map(|(_, e)| e),
-                CallTarget::Ext(idx) | CallTarget::Use(idx) => {
-                    let name = self.lib_name_of_idx(*idx)?;
-                    hc.lib_tables.get(name)?.funcs.get(selector)
-                }
-            },
-            CallSpec::Splice { lib, selector } => {
-                let name = self.lib_name_of_idx(*lib)?;
-                hc.lib_tables.get(name)?.funcs.get(selector)
-            }
-        }
+        self.injected
+            .header_checks
+            .resolve_call(*call, |idx| self.lib_name_of_idx(idx))
     }
 
     /// §3.4 / G8 / A5 / A9: compile-time framed call argument checking against
@@ -843,6 +822,11 @@ impl Syntax {
                         "function '{name}' on {where_} declares {declared} parameter(s) \
                          but is called with {argc}"
                     )));
+                }
+                // A single nil/tuple input can encode exactly like zero or
+                // multiple inputs. Use the checked signature when printing.
+                if declared == 1 {
+                    self.emit.source_map.register_single_arg(*call);
                 }
                 Ok(())
             }
@@ -1298,7 +1282,7 @@ impl Syntax {
     }
 }
 
-fn parse_fin_func_spec(id: &str) -> Ret<Option<(Bytecode, u8, usize, bool)>> {
+fn parse_fin_func_spec(id: &str) -> Ret<Option<(Bytecode, u8, usize)>> {
     let Some(spec) = fin_source_call_spec(id).map_err(|e| sys::err(e.to_string()))? else {
         return Ok(None);
     };
@@ -1306,46 +1290,36 @@ fn parse_fin_func_spec(id: &str) -> Ret<Option<(Bytecode, u8, usize, bool)>> {
         spec.family,
         spec.id,
         spec.argc().map_err(|e| sys::err(e.to_string()))? as usize,
-        true,
     )))
 }
 
-fn build_fin_ir_func(
-    inst: Bytecode,
-    fin_id: u8,
-    argvs: Vec<Box<FitIR>>,
-    hrtv: bool,
-) -> Ret<Box<FitIR>> {
-    build_param1_multi_node(hrtv, inst, fin_id, argvs).map_err(|e| sys::Error::fault(e.to_string()))
+fn build_fin_ir_func(inst: Bytecode, fin_id: u8, argvs: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> {
+    build_param1_multi_node(inst, fin_id, argvs).map_err(|e| sys::Error::fault(e.to_string()))
 }
 
 pub(super) fn build_log_irnode(inst: Bytecode, argvs: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> {
     let mut argvs = std::collections::VecDeque::from(argvs);
     let take = |argvs: &mut std::collections::VecDeque<Box<FitIR>>| argvs.pop_front().unwrap();
     Ok(match inst {
-        Bytecode::LOG1 => crate::ir::boxed(IRNodeDouble {
-            hrtv: false,
+        Bytecode::LOG1 => draft::boxed(IRNodeDouble {
             inst,
             subx: take(&mut argvs),
             suby: take(&mut argvs),
         }),
-        Bytecode::LOG2 => crate::ir::boxed(IRNodeTriple {
-            hrtv: false,
+        Bytecode::LOG2 => draft::boxed(IRNodeTriple {
             inst,
             subx: take(&mut argvs),
             suby: take(&mut argvs),
             subz: take(&mut argvs),
         }),
-        Bytecode::LOG3 => crate::ir::boxed(IRNodeQuad {
-            hrtv: false,
+        Bytecode::LOG3 => draft::boxed(IRNodeQuad {
             inst,
             subx: take(&mut argvs),
             suby: take(&mut argvs),
             subz: take(&mut argvs),
             subw: take(&mut argvs),
         }),
-        Bytecode::LOG4 => crate::ir::boxed(IRNodeQuint {
-            hrtv: false,
+        Bytecode::LOG4 => draft::boxed(IRNodeQuint {
             inst,
             suba: take(&mut argvs),
             subb: take(&mut argvs),
@@ -1361,26 +1335,22 @@ fn build_ir_func(
     inst: Bytecode,
     pms: usize,
     args: usize,
-    rs: usize,
     argvs: Vec<Box<FitIR>>,
-    refs: &mut crate::ir::C9BodyRecord,
 ) -> Ret<Box<FitIR>> {
-    fn take_immediate_u8(arg: &FitIR, refs: &mut crate::ir::C9BodyRecord) -> Ret<u8> {
+    fn take_immediate_u8(arg: &FitIR, argument: u8, uses: &mut Vec<draft::Immediate>) -> Ret<u8> {
         use Bytecode::*;
         if let Some(node) = arg.as_wrap_one() {
-            return take_immediate_u8(&node.node, refs);
+            return take_immediate_u8(&node.node, argument, uses);
         }
-        // A named-constant reference emits exactly its push chain — the
-        // same immediate bytes the inlined literal produced pre-C8 — so the
-        // immediate-operand check sees through the marker (the width law
-        // still applies: only P0..P3 / PU8 faces fit).
-        // an immediate-operand consumption bakes the constant's
-        // bytes into ANOTHER instruction — no relocation region exists for
-        // it (plan task 5 reserves the immediate-bit slot kind), so the
-        // reference retires from the region reconciliation tally.
+        // The literal is encoded inside the consuming instruction. Keep
+        // every constant's argument position until the tree is frozen.
         if let Some(node) = arg.as_const_ref() {
-            refs.retire(&node.name);
-            return take_immediate_u8(&node.node, refs);
+            uses.push(draft::Immediate {
+                argument,
+                name: node.name.clone(),
+                span: node.span,
+            });
+            return take_immediate_u8(&node.node, argument, uses);
         }
         if let Some(node) = arg.as_leaf() {
             return match node.inst {
@@ -1400,85 +1370,87 @@ fn build_ir_func(
     }
 
     let mut argvs = std::collections::VecDeque::from(argvs);
-    let hrtv = rs == 1;
     let take = |argvs: &mut std::collections::VecDeque<Box<FitIR>>| argvs.pop_front().unwrap();
-    let mut take_param = |argvs: &mut std::collections::VecDeque<Box<FitIR>>| -> Ret<u8> {
-        let arg = take(argvs);
-        take_immediate_u8(arg.as_ref(), refs)
-    };
     if pms == 0 {
         return Ok(match args {
-            0 => crate::ir::boxed(IRNodeLeaf::notext(hrtv, inst)),
-            1 => crate::ir::boxed(IRNodeSingle {
-                hrtv,
+            0 => IRNodeLeaf::notext(inst).try_boxed()?,
+            1 => IRNodeSingle {
                 inst,
                 subx: take(&mut argvs),
-            }),
-            2 => crate::ir::boxed(IRNodeDouble {
-                hrtv,
+            }
+            .try_boxed()?,
+            2 => IRNodeDouble {
                 inst,
                 subx: take(&mut argvs),
                 suby: take(&mut argvs),
-            }),
-            3 => crate::ir::boxed(IRNodeTriple {
-                hrtv,
+            }
+            .try_boxed()?,
+            3 => IRNodeTriple {
                 inst,
                 subx: take(&mut argvs),
                 suby: take(&mut argvs),
                 subz: take(&mut argvs),
-            }),
-            4 => crate::ir::boxed(IRNodeQuad {
-                hrtv,
+            }
+            .try_boxed()?,
+            4 => IRNodeQuad {
                 inst,
                 subx: take(&mut argvs),
                 suby: take(&mut argvs),
                 subz: take(&mut argvs),
                 subw: take(&mut argvs),
-            }),
-            5 => crate::ir::boxed(IRNodeQuint {
-                hrtv,
+            }
+            .try_boxed()?,
+            5 => IRNodeQuint {
                 inst,
                 suba: take(&mut argvs),
                 subb: take(&mut argvs),
                 subc: take(&mut argvs),
                 subd: take(&mut argvs),
                 sube: take(&mut argvs),
-            }),
+            }
+            .try_boxed()?,
             _ => return fail!("cannot match ir call type: params({}), args({})", pms, args),
         });
     }
-    if pms == 1 {
-        let para = take_param(&mut argvs)?;
-        return Ok(match args {
-            0 => crate::ir::boxed(IRNodeParam1 {
-                hrtv,
+    let mut uses = Vec::new();
+    let node = if pms == 1 {
+        let para = take_immediate_u8(&take(&mut argvs), 0, &mut uses)?;
+        match args {
+            0 => IRNodeParam1 {
                 inst,
                 para,
                 text: s!(""),
-            }),
-            1 => push_single_p1_hr(hrtv, inst, para, take(&mut argvs)),
+            }
+            .try_boxed()?,
+            1 => IRNodeParam1Single {
+                inst,
+                para,
+                subx: take(&mut argvs),
+            }
+            .try_boxed()?,
             _ => return fail!("cannot match ir call type: params({}), args({})", pms, args),
-        });
-    }
-    if pms == 2 {
-        let p1 = take_param(&mut argvs)?;
-        let p2 = take_param(&mut argvs)?;
-        return Ok(match args {
-            0 => crate::ir::boxed(IRNodeParam2 {
-                hrtv,
+        }
+    } else if pms == 2 {
+        let p1 = take_immediate_u8(&take(&mut argvs), 0, &mut uses)?;
+        let p2 = take_immediate_u8(&take(&mut argvs), 1, &mut uses)?;
+        match args {
+            0 => IRNodeParam2 {
                 inst,
                 para: [p1, p2],
-            }),
-            1 => crate::ir::boxed(IRNodeParam2Single {
-                hrtv,
+            }
+            .try_boxed()?,
+            1 => IRNodeParam2Single {
                 inst,
                 para: [p1, p2],
                 subx: take(&mut argvs),
-            }),
+            }
+            .try_boxed()?,
             _ => return fail!("cannot match ir call type: params({}), args({})", pms, args),
-        });
-    }
-    fail!("cannot match ir call type: params({}), args({})", pms, args)
+        }
+    } else {
+        return fail!("cannot match ir call type: params({}), args({})", pms, args);
+    };
+    Ok(draft::with_immediates(node, uses))
 }
 
 fn concat_func_args(mut args: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> {
@@ -1486,8 +1458,7 @@ fn concat_func_args(mut args: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> {
         return Ok(push_inst(Bytecode::PNBUF));
     };
     while let Some(arg) = args.pop() {
-        res = crate::ir::boxed(IRNodeDouble {
-            hrtv: true,
+        res = draft::boxed(IRNodeDouble {
             inst: Bytecode::CAT,
             subx: arg,
             suby: res,
@@ -1504,7 +1475,7 @@ fn pack_call_args(mut subs: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> {
             let len = subs.len();
             subs.push(push_num(len as u128));
             subs.push(push_inst(Bytecode::PACKTUPLE));
-            Ok(crate::ir::boxed(Syntax::build_irlist(subs)?))
+            Ok(draft::boxed(Syntax::build_irlist(subs)?))
         }
     }
 }
@@ -1516,7 +1487,7 @@ pub(super) fn pack_explicit_tuple(mut subs: Vec<Box<FitIR>>) -> Ret<Box<FitIR>> 
     }
     subs.push(push_num(len as u128));
     subs.push(push_inst(Bytecode::PACKTUPLE));
-    Ok(crate::ir::boxed(Syntax::build_irlist(subs)?))
+    Ok(draft::boxed(Syntax::build_irlist(subs)?))
 }
 
 /// table-driven L1 return type for the `IrFn` builtin family, verified
@@ -1982,7 +1953,7 @@ pub(crate) fn unmodeled_opcode_l1(inst: Bytecode) -> crate::ir::L1Ty {
         | Bytecode::RET
         | Bytecode::END
         | Bytecode::IRBYTECODE
-        | Bytecode::IRLIST
+        | Bytecode::IRLISTR
         | Bytecode::IRBLOCK
         | Bytecode::IRBLOCKR
         | Bytecode::IRIF
@@ -1991,7 +1962,7 @@ pub(crate) fn unmodeled_opcode_l1(inst: Bytecode) -> crate::ir::L1Ty {
         | Bytecode::IRBREAK
         | Bytecode::IRCONTINUE
         | Bytecode::IRLEAVE
-        | Bytecode::____________fa
+        | Bytecode::IRLIST
         | Bytecode::____________fb
         | Bytecode::____________fc
         | Bytecode::BURN

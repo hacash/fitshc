@@ -161,6 +161,45 @@ pub struct HeaderCallTable {
 }
 
 impl HeaderCallTable {
+    /// Resolve a call against this unit. The caller supplies its actual
+    /// library slot bindings, which need not follow declaration order.
+    #[cfg(feature = "syntax")]
+    pub(crate) fn resolve_call<'a>(
+        &self,
+        call: super::CallSpec,
+        lib_name: impl FnOnce(u8) -> Option<&'a str>,
+    ) -> Option<&FnShapeEntry> {
+        use super::{CallSpec, CallTarget};
+        match call {
+            CallSpec::Invoke {
+                target: CallTarget::Self_,
+                selector,
+                ..
+            } => self.own_funcs.get(&selector),
+            CallSpec::Invoke {
+                target: CallTarget::This | CallTarget::Upper,
+                selector,
+                ..
+            } => self
+                .own_funcs
+                .get(&selector)
+                .or_else(|| self.parent_declaring(selector).map(|(_, entry)| entry)),
+            CallSpec::Invoke {
+                target: CallTarget::Super,
+                selector,
+                ..
+            } => self.parent_declaring(selector).map(|(_, entry)| entry),
+            CallSpec::Invoke {
+                target: CallTarget::Ext(lib) | CallTarget::Use(lib),
+                selector,
+                ..
+            }
+            | CallSpec::Splice { lib, selector } => {
+                self.lib_tables.get(lib_name(lib)?)?.funcs.get(&selector)
+            }
+        }
+    }
+
     /// whether the check engine has ANY table it could
     /// consult — the injection gate in `compile_body` arms when the feature
     /// master switch is on (`enabled`), when this predicate holds, or (C2/

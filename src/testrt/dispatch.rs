@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use crate::vm::action::P2SHScriptProve;
 use crate::vm::contract::ContractAddrListW1;
-use crate::vm::ir as vir;
-use crate::vm::{Bytecode, CompoItem, ContractAddress, FitIR, Value, calc_func_sign};
+use crate::vm::{Bytecode, CompoItem, ContractAddress, Value, calc_func_sign};
 use field::{Address, Amount, BytesW2, Decode, Encode, Uint1};
 use sys::{Ret, errf};
 
@@ -16,7 +15,7 @@ use crate::runner::{ExecChain, LogRecord, Receipt};
 use crate::txbuild;
 use devchain::sim::simchain::ContractKvRead;
 
-use super::argv_abi::{codegen_nodes, unpack_argv, value_ir_nodes};
+use super::argv_abi::{burn_prologue, unpack_argv};
 use super::backend::name_or_addr_merged;
 
 use super::{Modifiers, TestRtHost, UpdatePayload};
@@ -30,17 +29,27 @@ use crate::vm::fitshc::{MAIN_LIB_SLOT, TEST_LIB_SLOT};
 /// the redirect constants can never leak into it.
 const VIEW_TARGET_LIB_IDX: u8 = 1;
 
+/// A unary maincall receives its entire packed value, even Nil or a tuple.
+/// Hooks and calls without a known signature keep the ordinary argv law.
+fn unpack_call_args(param: Value, declared: Option<usize>) -> Vec<Value> {
+    if declared == Some(1) {
+        vec![param]
+    } else {
+        unpack_argv(param)
+    }
+}
+
 impl<'a> TestRtHost<'a> {
     /// The maincall whose `calc_func_sign` equals the selector (REFACTOR
     /// §1.A.4). Unique by construction — the frontend's compile-time
     /// collision check rejects a section whose maincall names share a
     /// selector.
-    fn maincall_of_selector(&self, selector: &[u8; 4]) -> Option<String> {
+    fn maincall_of_selector(&self, selector: &[u8; 4]) -> Option<(String, usize)> {
         self.section
             .maincalls
-            .keys()
-            .find(|n| calc_func_sign(n) == *selector)
-            .cloned()
+            .iter()
+            .find(|(name, _)| calc_func_sign(name) == *selector)
+            .map(|(name, template)| (name.clone(), template.params.len()))
     }
 
     /// The main-slot dispatch : selector reverse-lookup → the
@@ -54,14 +63,13 @@ impl<'a> TestRtHost<'a> {
         param: Value,
         policy: &chain_policy::ChainPolicy,
     ) -> Result<Value, sys::Error> {
-        let args = unpack_argv(param);
-        let Some(name) = self.maincall_of_selector(selector) else {
+        let Some((name, arity)) = self.maincall_of_selector(selector) else {
             return Err(self.fault(&format!(
                 "main: no maincall of this section matches selector 0x{}",
                 hex::encode(selector)
             )));
         };
-        self.submit_run(&name, args, policy)
+        self.submit_run(&name, unpack_call_args(param, Some(arity)), policy)
     }
 }
 
@@ -356,28 +364,8 @@ impl<'a> TestRtHost<'a> {
         selector: [u8; 4],
         args: &[Value],
     ) -> Result<Value, sys::Error> {
-        let mut nodes: Vec<Box<FitIR>> = Vec::new();
-        let pack = |nodes: &mut Vec<Box<FitIR>>| -> Result<(), sys::Error> {
-            match args.len() {
-                0 => nodes.push(vir::push_nil()),
-                1 => value_ir_nodes(&args[0], nodes)
-                    .map_err(|e| self.fault(&format!("test.view: {e}")))?,
-                n => {
-                    for a in args {
-                        value_ir_nodes(a, nodes)
-                            .map_err(|e| self.fault(&format!("test.view: {e}")))?;
-                    }
-                    nodes.push(vir::push_num(n as u128));
-                    nodes.push(vir::push_inst(Bytecode::PACKTUPLE));
-                }
-            }
-            Ok(())
-        };
-        pack(&mut nodes)?;
-        let mut codes = match codegen_nodes(&nodes) {
-            Ok(c) => c,
-            Err(e) => return Err(self.fault(&format!("test.view: {e}"))),
-        };
+        let mut codes =
+            burn_prologue(args, &[]).map_err(|e| self.fault(&format!("test.view: {e}")))?;
         codes.push(Bytecode::CALLEXTVIEW as u8);
         codes.push(VIEW_TARGET_LIB_IDX); // addrlist position of the view target
         codes.extend_from_slice(&selector);
@@ -1318,15 +1306,15 @@ impl hvm::tools::ExternalLib for TestRtHost<'_> {
         // --verbose live surface: the external call sequence (slot /
         // method+args / return), §3.4.7.
         let dbg_line = self.verbose.then(|| {
-            let name = if lib == MAIN_LIB_SLOT {
+            let (name, declared) = if lib == MAIN_LIB_SLOT {
                 match self.maincall_of_selector(&selector) {
-                    Some(n) => format!("main.{n}"),
-                    None => format!("main.<0x{}>", hex::encode(selector)),
+                    Some((n, arity)) => (format!("main.{n}"), Some(arity)),
+                    None => (format!("main.<0x{}>", hex::encode(selector)), None),
                 }
             } else {
-                format!("test.{}", self.hooks.name_of(&selector))
+                (format!("test.{}", self.hooks.name_of(&selector)), None)
             };
-            let args: Vec<String> = unpack_argv(param.clone())
+            let args: Vec<String> = unpack_call_args(param.clone(), declared)
                 .iter()
                 .map(crate::simexec::value_text)
                 .collect();

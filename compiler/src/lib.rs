@@ -42,7 +42,7 @@ pub mod rt;
 pub use hvm_codegen::{
     convert_ir_to_bytecode, convert_ir_to_runtime_bytecode, runtime_irs_to_exec_bytecodes,
 };
-pub use ir::{FitExt, FitIR, FitOps, IR, IRNodeArray, VmIR};
+pub use ir::{FitExt, FitIR, IR, IRNodeArray, VmIR};
 pub use lang::SourceMap;
 pub use rt::{
     ACTION_DEFS, ACTION_ENV_DEFS, ACTION_VIEW_DEFS, DecodedInst, KwTy, OpTy, Token, TokenSpan,

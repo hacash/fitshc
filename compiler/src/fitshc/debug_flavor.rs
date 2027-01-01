@@ -933,12 +933,12 @@ impl Stripper<'_> {
                     depth -= 1;
                     expect_operand = false;
                 }
-                Some(Partition(',')) => {
-                    if depth == 0 {
-                        break;
-                    }
-                    expect_operand = true;
-                }
+                // A nested value block can contain multiple complete
+                // statements, e.g. ir_leave(2, { x += 1 x }). Only its
+                // delimiters affect the outer statement's extent. Applying
+                // the top-level operand rules here would strand its ')'.
+                _ if depth > 0 => {}
+                Some(Partition(',')) => break,
                 Some(Partition('?')) | Some(Token::Operator(_)) => {
                     expect_operand = true;
                 }
@@ -995,9 +995,9 @@ impl Stripper<'_> {
                     expect_operand = false;
                     continue;
                 }
-                Some(Keyword(KwTy::Abort | KwTy::End | KwTy::Break | KwTy::Continue))
-                    if expect_operand =>
-                {
+                Some(Keyword(
+                    KwTy::Abort | KwTy::Revert | KwTy::End | KwTy::Break | KwTy::Continue,
+                )) if expect_operand => {
                     i += 1;
                     break;
                 }

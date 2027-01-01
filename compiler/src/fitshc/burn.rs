@@ -26,7 +26,6 @@
 //! - After patching, every changed function re-runs
 //!   [`crate::rt::verify_bytecodes`] and the function-size capacity check.
 
-use crate::ir::FitOps;
 use hvm_address::VmPolicyExt as _;
 use std::collections::BTreeMap;
 
@@ -609,10 +608,9 @@ pub fn encode_const_region(
         .map_err(|e| BurnRejection::compat(format!("const '{name}': {}", e.msg)))?;
     let node = cast_const_node_same_cluster(node, declared_ty, policy)
         .map_err(|e| BurnRejection::compat(format!("const '{name}': {}", e.msg)))?;
-    let mut buf = Vec::new();
-    node.codegen_into(&mut buf)
-        .map_err(|e| BurnRejection::compat(format!("const '{name}': emit: {}", e.1)))?;
-    Ok(buf)
+    crate::ir::lower(&node)
+        .and_then(|vm| hvm_codegen::codegen(&vm))
+        .map_err(|e| BurnRejection::compat(format!("const '{name}': emit: {}", e.1)))
 }
 
 /// Placeholder override for a typed constant without a source default (plan

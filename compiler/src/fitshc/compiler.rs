@@ -602,6 +602,77 @@ pub fn compile_only_fn_at(
     external_headers: &[ExternalHeader],
     policy: &chain_policy::ChainPolicy,
 ) -> Ret<CompileAnnotateOut> {
+    let mut state = prepare_only_fn(
+        file,
+        code,
+        only_fn,
+        external_bodies,
+        external_headers,
+        policy,
+    )?;
+    for (name, bytes) in external_rv64im {
+        state
+            .external_rv64im
+            .insert((*name).to_string(), bytes.clone());
+    }
+    parse_top_level(&mut state, policy)?;
+    Ok((
+        (state.contract, state.source_maps, state.contract_name),
+        state.warnings,
+        state.only_fn_lines,
+    ))
+}
+
+/// Source inspection returns the same release artifact used for disassembly
+/// and, on request, the matching IRCode function body in canonical FitSH.
+pub struct InspectedFunction {
+    pub contract: Contract,
+    pub lines: Option<(u32, u32)>,
+    pub source_map: Option<SourceMap>,
+    pub source_body: Option<String>,
+}
+
+/// Pass an indent unit to request FitSH. Size tables, IR and assembly views
+/// skip formatting, and bytecode functions have no language view.
+pub fn inspect_only_fn_at(
+    file: &str,
+    code: &str,
+    only_fn: &str,
+    external_bodies: &[ExternalBody],
+    external_headers: &[ExternalHeader],
+    indent: Option<&str>,
+    policy: &chain_policy::ChainPolicy,
+) -> Ret<InspectedFunction> {
+    let mut state = prepare_only_fn(
+        file,
+        code,
+        only_fn,
+        external_bodies,
+        external_headers,
+        policy,
+    )?;
+    state.only_fn_body_indent = indent.map(str::to_owned);
+    parse_top_level(&mut state, policy)?;
+    Ok(InspectedFunction {
+        contract: state.contract,
+        lines: state.only_fn_lines,
+        source_map: state
+            .source_maps
+            .into_iter()
+            .find(|(name, _)| name == only_fn)
+            .map(|(_, map)| map),
+        source_body: state.only_fn_source_body,
+    })
+}
+
+fn prepare_only_fn(
+    file: &str,
+    code: &str,
+    only_fn: &str,
+    external_bodies: &[ExternalBody],
+    external_headers: &[ExternalHeader],
+    policy: &chain_policy::ChainPolicy,
+) -> Ret<ParseState> {
     let tkr = Tokenizer::new(code.as_bytes(), policy.clone());
     let (tokens, spans) = tkr
         .parse_with_spans()
@@ -614,11 +685,6 @@ pub fn compile_only_fn_at(
             .map_err(|e| sys::err(e.to_string()))?;
     let mut state = ParseState::with_spans(tokens, spans, Some(file.to_string()));
     state.flavor = Flavor::Release;
-    for (name, bytes) in external_rv64im {
-        state
-            .external_rv64im
-            .insert((*name).to_string(), bytes.clone());
-    }
     for body in external_bodies {
         state
             .external_bodies
@@ -629,15 +695,7 @@ pub fn compile_only_fn_at(
     // Inspection does not emit on-chain artifacts; placeholders are enough
     // so `inherit [P]` / `library [L]` compile without `[addr]`.
     state.sim_addrlist = true;
-
-    parse_top_level(&mut state, policy)?;
-    let lines = state.only_fn_lines;
-    let warnings = std::mem::take(&mut state.warnings);
-    Ok((
-        (state.contract, state.source_maps, state.contract_name),
-        warnings,
-        lines,
-    ))
+    Ok(state)
 }
 
 pub fn compile(code: &str, policy: &chain_policy::ChainPolicy) -> Ret<FitshCompileOutput> {
@@ -745,7 +803,10 @@ pub fn check_deployment(
         match code.parse_conf()?.code_type() {
             CodeType::Bytecode => hosts.check_bytecode(&code.data)?,
             CodeType::IRNode => {
-                hosts.check_bytecode(&crate::convert_ir_to_runtime_bytecode(&code.data)?)?
+                hosts.check_bytecode(&hvm_codegen::convert_ir_to_runtime_bytecode_with_entry(
+                    &code.data,
+                    vmwire::rt::verify::VerifyEntryStack::Argv,
+                )?)?
             }
             CodeType::RV64IM => {} // RV64IM kernels have no Ext-A calls.
         }

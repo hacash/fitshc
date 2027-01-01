@@ -2,7 +2,6 @@
 use super::ir::*;
 use super::rt::*;
 use std::convert::Infallible;
-use std::marker::PhantomData;
 use sys::*;
 
 pub mod compound;
@@ -172,7 +171,9 @@ pub fn format_ircode_to_lang_indent(
     Ok(format_ir_body(&block, map, indent, policy))
 }
 
-/// Print a parsed VM or compiler body with the same recovery and name policy.
+/// Print a standalone body with optional names. The operations already
+/// include any assertion, abort or require rewrites. Recompile the text
+/// with native assertions and require rewriting disabled.
 pub fn format_ir_body<X: PrintExtension>(
     block: &IRNodeArray<X>,
     map: Option<&SourceMap>,
@@ -189,6 +190,39 @@ pub fn format_ir_body_for<X: PrintExtension>(
     policy: &chain_policy::ChainPolicy,
     hosts: vmwire::catalog::HostInterface,
 ) -> String {
+    let opt = body_print_options(map, indent);
+    Formater::new(&opt, policy.clone())
+        .with_hosts(hosts)
+        .print(block)
+}
+
+/// Print only what the function defines, omitting a verified prelude that
+/// the caller will generate again. Supply the same declarations during
+/// recompilation, including the call signatures for ambiguous nil/tuple data.
+/// As with [`format_ir_body`], apply source rewrites only on the first parse.
+pub fn format_ir_body_in<X: PrintExtension>(
+    block: &IRNodeArray<X>,
+    map: Option<&SourceMap>,
+    indent: &str,
+    policy: &chain_policy::ChainPolicy,
+    hosts: vmwire::catalog::HostInterface,
+    declarations: BodyDeclarations<'_>,
+) -> Ret<String> {
+    if block.inst != Bytecode::IRBLOCK {
+        return fail!("expected a function body root");
+    }
+    let mut opt = body_print_options(map, indent);
+    opt.declarations = declarations;
+    let result = Formater::new(&opt, policy.clone())
+        .with_hosts(hosts)
+        .print(block);
+    if let Some(message) = opt.take_print_error() {
+        return Err(sys::err(message));
+    }
+    Ok(result)
+}
+
+fn body_print_options<'a>(map: Option<&'a SourceMap>, indent: &'a str) -> PrintOption<'a> {
     let mut opt = PrintOption::new(indent, 0);
     if let Some(map) = map {
         opt.map = Some(map);
@@ -208,9 +242,7 @@ pub fn format_ir_body_for<X: PrintExtension>(
     opt.flatten_syscall_cat = true;
     opt.recover_literals = true;
     opt.simplify_numeric_as_suffix = true;
-    Formater::new(&opt, policy.clone())
-        .with_hosts(hosts)
-        .print(block)
+    opt
 }
 
 /// Security-oriented FitSH view for transaction review. It preserves the

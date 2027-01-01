@@ -34,7 +34,9 @@ impl Syntax {
             mut untyped_uint,
         } = self.parse_prefix_expr(policy)?;
         loop {
-            if self.try_parse_postfix(&mut left, policy)? {
+            let (next, matched) = self.try_parse_postfix(left, policy)?;
+            left = next;
+            if matched {
                 untyped_uint = false;
                 continue;
             }
@@ -84,8 +86,7 @@ impl Syntax {
                 }
                 UintLiteralCombine::Keep(subx, suby) => {
                     untyped_uint = false;
-                    left = crate::ir::boxed(IRNodeDouble {
-                        hrtv: true,
+                    left = draft::boxed(IRNodeDouble {
                         inst: op.bytecode(),
                         subx,
                         suby,
@@ -95,20 +96,17 @@ impl Syntax {
         }
         if min_prec == 0 && self.cursor.eat_partition('?') {
             left.checkretval()?;
-            let before = self.slot_tys.clone();
+            // CHOOSE evaluates both values, in order. Only IRIF/IRIFR have
+            // mutually exclusive arms and need a join of slot states.
             let yes = self
                 .with_ternary_true_branch(true, |s| s.parse_expr_bp(0, policy))?
                 .node;
             yes.checkretval()?;
-            let after_yes = self.slot_tys.clone();
             if !self.cursor.eat_keyword(KwTy::Colon) {
                 return Err(self.err_here("ternary expression missing ':' after '?'"));
             }
-            self.slot_tys = before;
             let no = self.parse_expr_bp(0, policy)?.node;
             no.checkretval()?;
-            let after_no = self.slot_tys.clone();
-            self.slot_tys = self.join_slot_tys(&after_yes, &after_no);
             untyped_uint = false;
             left = Self::build_choose_node(left, yes, no);
         }
@@ -119,8 +117,7 @@ impl Syntax {
     }
 
     fn build_choose_node(cond: Box<FitIR>, yes: Box<FitIR>, no: Box<FitIR>) -> Box<FitIR> {
-        crate::ir::boxed(IRNodeTriple {
-            hrtv: true,
+        draft::boxed(IRNodeTriple {
             inst: Bytecode::CHOOSE,
             subx: cond,
             suby: yes,
@@ -198,11 +195,7 @@ impl Syntax {
     ///   the result — the value must fit, otherwise the literal
     ///   expression is a compile error directing to a wider type. No
     ///   silent widening past a written type (`255u8 + 1u8` refuses).
-    pub(crate) fn fold_uint_literal_result(
-        typed: bool,
-        target: ValueTy,
-        value: u128,
-    ) -> Ret<Box<FitIR>> {
+    fn fold_uint_literal_result<X>(typed: bool, target: ValueTy, value: u128) -> Ret<Box<IR<X>>> {
         if typed {
             let max = target
                 .uint_bits()
@@ -220,7 +213,7 @@ impl Syntax {
             // emits ZERO instructions when the value's natural encoding
             // already sits at `target`, and the full cast when the target
             // is wider. User-written `as` lowering never passes here.
-            return Ok(Self::cast_literal_up(push_num(value), target));
+            return Ok(Self::emit_uint_literal(value, target));
         }
         let natural = uint::natural_type(value);
         let ty = uint::common_type(target, natural).unwrap_or(natural);
@@ -229,14 +222,14 @@ impl Syntax {
 
     /// Function bodies and const definitions share both the math and the
     /// result width. The count never participates in width promotion.
-    pub(crate) fn fold_uint_pair(
+    pub(crate) fn fold_uint_pair<X>(
         op: OpTy,
-        left: &FitIR,
-        right: &FitIR,
+        left: &IR<X>,
+        right: &IR<X>,
         a: u128,
         b: u128,
         left_untyped: bool,
-    ) -> Ret<Box<FitIR>> {
+    ) -> Ret<Box<IR<X>>> {
         let lt = Self::literal_produced_width(left);
         if uint::width_rule(op.bytecode()) == Some(uint::WidthRule::Left) {
             if !left_untyped {
@@ -364,24 +357,18 @@ impl Syntax {
         // constant expressions and body literal pairs can never disagree.
         // Only the folding ops enter it: comparisons and `++` keep their
         // runtime-op faces below.
-        if matches!(
-            op,
-            OpTy::ADD
-                | OpTy::SUB
-                | OpTy::MUL
-                | OpTy::DIV
-                | OpTy::MOD
-                | OpTy::POW
-                | OpTy::BAND
-                | OpTy::BXOR
-                | OpTy::BOR
-                | OpTy::BSHL
-                | OpTy::BSHR
-        ) {
+        if op.folds_uint_literals() {
             // DEF-h1-1: the C3 fold face answers at the expression cursor —
             // same placement law the parse errors use.
-            let node = Self::fold_uint_pair(op, &*left, &*right, a, b, left_untyped)
-                .map_err(|e| self.err_here(e.to_string()))?;
+            let node = Self::fold_uint_pair(
+                op,
+                Self::literal_inner(&left),
+                Self::literal_inner(&right),
+                a,
+                b,
+                left_untyped,
+            )
+            .map_err(|e| self.err_here(e.to_string()))?;
             return Ok(UintLiteralCombine::Folded(node));
         }
         if matches!(op, OpTy::CAT) {
@@ -426,17 +413,21 @@ impl Syntax {
     }
 
     fn align_uint_literal_widths(left: Box<FitIR>, right: Box<FitIR>) -> (Box<FitIR>, Box<FitIR>) {
-        let left_ty = Self::literal_produced_width(left.as_ref());
-        let right_ty = Self::literal_produced_width(right.as_ref());
+        let left_ty = Self::literal_produced_width(Self::literal_inner(&left));
+        let right_ty = Self::literal_produced_width(Self::literal_inner(&right));
         let ty = uint::common_type(left_ty, right_ty).expect("literal widths");
         (
-            Self::cast_literal_up(left, ty),
-            Self::cast_literal_up(right, ty),
+            Self::cast_literal_up(left, left_ty, ty),
+            Self::cast_literal_up(right, right_ty, ty),
         )
     }
 
-    pub(crate) fn emit_uint_literal(value: u128, ty: ValueTy) -> Box<FitIR> {
-        Self::cast_literal_up(push_num(value), ty)
+    fn emit_uint_literal<X>(value: u128, ty: ValueTy) -> Box<IR<X>> {
+        Self::cast_literal_up(
+            vmwire::rt::ir::push_num(value),
+            uint::natural_type(value),
+            ty,
+        )
     }
 
     fn is_uint_literal_node(node: &FitIR) -> bool {
@@ -459,9 +450,8 @@ impl Syntax {
 
     /// `100u64` is a cast wrapped around the number's own encoding.
     /// A bare `70000` is itself a `CU32` of raw bytes, and is not a suffix.
-    pub(crate) fn literal_suffix_floor(node: &FitIR) -> Option<ValueTy> {
+    fn literal_suffix_floor<X>(node: &IR<X>) -> Option<ValueTy> {
         use Bytecode::*;
-        let node = Self::literal_inner(node);
         let single = node.as_single()?;
         let ty = match single.inst {
             CU8 => ValueTy::U8,
@@ -476,9 +466,8 @@ impl Syntax {
         if natural_wide { None } else { Some(ty) }
     }
 
-    pub(crate) fn literal_produced_width(node: &FitIR) -> ValueTy {
+    fn literal_produced_width<X>(node: &IR<X>) -> ValueTy {
         use Bytecode::*;
-        let node = Self::literal_inner(node);
         if let Some(floor) = Self::literal_suffix_floor(node) {
             return floor;
         }
@@ -508,8 +497,8 @@ impl Syntax {
         ValueTy::U8
     }
 
-    pub(crate) fn cast_literal_up(node: Box<FitIR>, ty: ValueTy) -> Box<FitIR> {
-        if Self::literal_produced_width(node.as_ref()).uint_bits() >= ty.uint_bits() {
+    fn cast_literal_up<X>(node: Box<IR<X>>, from: ValueTy, ty: ValueTy) -> Box<IR<X>> {
+        if from.uint_bits() >= ty.uint_bits() {
             node
         } else {
             Self::build_cast_node(node, ty)
@@ -574,7 +563,7 @@ impl Syntax {
             Token::Partition('{') => {
                 self.cursor.rewind_one();
                 let result = self.mode.expect_retval && !self.cursor.nonfinal_leave_block();
-                Ok(crate::ir::boxed(self.parse_group_block(result, policy)?))
+                Ok(draft::boxed(self.parse_group_block(result, policy)?))
             }
             Token::Operator(OpTy::NOT) | Token::Keyword(KwTy::Not) => {
                 let expr = self.parse_expr_bp(OpTy::NOT.next_min_prec(), policy)?.node;
@@ -761,7 +750,7 @@ impl Syntax {
             }
             Some(Token::Keyword(sep @ (KwTy::Dot | KwTy::Colon | KwTy::DColon))) => {
                 if *sep == KwTy::Colon && self.mode.ternary_true_branch {
-                    return self.link_symbol(&id);
+                    return self.link_symbol(&id, policy);
                 }
                 // §8.6 (pre-M2): `name.field` without call parentheses is a
                 // field-access suffix, not a selector call. Selector
@@ -774,14 +763,14 @@ impl Syntax {
                     && !Self::dot_selector_call_form(&self.cursor)
                 {
                     self.cursor.next()?;
-                    let left = self.link_symbol(&id)?;
+                    let left = self.link_symbol(&id, policy)?;
                     return self.parse_field_suffix(left);
                 }
                 let sep = *sep;
                 self.cursor.next()?;
                 self.parse_identifier_receiver_call(id, sep, policy)
             }
-            _ => self.link_symbol(&id),
+            _ => self.link_symbol(&id, policy),
         }
     }
 
@@ -833,8 +822,7 @@ impl Syntax {
             crate::ir::L1Ty::RefStruct(schema) => self.ref_struct_field_read(left, schema, name),
             _ => {
                 let field = push_bytes(name.as_bytes())?;
-                Ok(crate::ir::boxed(IRNodeDouble {
-                    hrtv: true,
+                Ok(draft::boxed(IRNodeDouble {
                     inst: Bytecode::ITEMGET,
                     subx: left,
                     suby: field,
@@ -857,8 +845,15 @@ impl Syntax {
     /// reserved for modeled-rule violations (e.g. `Point + 1`, cross-cluster
     /// arithmetic) and keeps the hard compile error.
     pub(super) fn l1_of(&self, node: &FitIR) -> crate::ir::L1Ty {
+        if let Some(ty) = draft::read_type(node) {
+            return ty.clone();
+        }
+        let node = draft::strip_operand_facts(node);
         use Bytecode::*;
-        if let Some(t) = node.as_typed() {
+        if let Some(t) = node.as_construct() {
+            return t.l1.clone();
+        }
+        if let Some(t) = node.as_convert() {
             return t.l1.clone();
         }
         if let Some(w) = node.as_wrap_one() {
@@ -872,7 +867,7 @@ impl Syntax {
             return self.l1_of(cr.node.as_ref());
         }
         if let Some(f) = node.as_field_read() {
-            return f.l1.clone();
+            return f.field.l1.clone();
         }
         if let Some(sb) = node.as_splice_body()
             && let Some(last) = sb.subs.last()
@@ -885,6 +880,11 @@ impl Syntax {
             return self.l1_of(last.as_ref());
         }
         if let Some(arr) = node.as_array() {
+            if arr.inst == IRBLOCKR
+                && let Some(result) = Exits::block_result(&arr.subs, |value| self.l1_of(value))
+            {
+                return result;
+            }
             if arr.subs.len() == 1 {
                 return self.l1_of(arr.subs[0].as_ref());
             }
@@ -899,7 +899,7 @@ impl Syntax {
         }
         if let Some(s) = node.as_single() {
             return match s.inst {
-                IRBLOCKR | IRLIST => self.l1_of(s.subx.as_ref()),
+                IRBLOCKR | IRLISTR => self.l1_of(s.subx.as_ref()),
                 NOT | TLIST | TMAP | TNIL => crate::ir::L1Ty::Scalar(ValueTy::Bool),
                 // Literal cast wrappers (`push_num` wide literals and the
                 // `1u64` suffix form): the width is the cast's own.
@@ -1060,6 +1060,7 @@ impl Syntax {
 
     /// The receiver kind of a field-access base (write-back law).
     fn field_base_kind(node: &FitIR) -> crate::ir::FieldBaseKind {
+        let node = draft::strip_operand_facts(node);
         use Bytecode::*;
         if let Some(leaf) = node.as_leaf() {
             let idx = match leaf.inst {
@@ -1112,7 +1113,7 @@ impl Syntax {
         expr.node.checkretval()?;
         self.cursor
             .expect_partition(')', "(..) expression format invalid")?;
-        expr.node = crate::ir::boxed(IRNodeWrapOne { node: expr.node });
+        expr.node = draft::boxed(IRNodeWrapOne { node: expr.node });
         Ok(expr)
     }
 
@@ -1177,7 +1178,7 @@ impl Syntax {
         let count = subs.len();
         subs.push(push_num(count as u128));
         subs.push(push_inst(PACKMAP));
-        Ok(crate::ir::boxed(Self::build_irlist(subs)?))
+        Ok(draft::boxed(Self::build_irlist(subs)?))
     }
 
     fn parse_if_expr(&mut self, policy: &chain_policy::ChainPolicy) -> Ret<Box<FitIR>> {
@@ -1195,12 +1196,10 @@ impl Syntax {
         let keep_retval = keep_retval && (has_else || !self.cursor.nonfinal_leave_block());
         let then_keep = keep_retval && has_else;
         let before = self.slot_tys.clone();
-        let then_block = crate::ir::boxed(self.parse_group_block(then_keep, policy)?);
+        let then_block = draft::boxed(self.parse_group_block(then_keep, policy)?);
         let after_then = self.slot_tys.clone();
-        let then_term = Self::is_strong_terminator(&*then_block)
-            || (self.mode.in_splice && super::splice::splice_terminates(&*then_block));
+        let then_term = Exits::bypasses_join(&then_block);
         let mut node = IRNodeTriple {
-            hrtv: then_keep,
             inst: maybe!(then_keep, Bytecode::IRIFR, Bytecode::IRIF),
             subx: cond,
             suby: then_block,
@@ -1220,25 +1219,24 @@ impl Syntax {
             } else {
                 self.join_slot_tys(&before, &after_then)
             };
-            return Ok(crate::ir::boxed(node));
+            return Ok(draft::boxed(node));
         }
         // Else branch sees the pre-if slot types, not then-branch mutations.
         self.slot_tys = before;
         node.subz = if self.cursor.eat_keyword(KwTy::If) {
             self.with_expect_retval(keep_retval, |s| s.parse_if_expr(policy))?
         } else {
-            crate::ir::boxed(self.parse_group_block(keep_retval, policy)?)
+            draft::boxed(self.parse_group_block(keep_retval, policy)?)
         };
         let after_else = self.slot_tys.clone();
-        let else_term = Self::is_strong_terminator(&*node.subz)
-            || (self.mode.in_splice && super::splice::splice_terminates(&*node.subz));
+        let else_term = Exits::bypasses_join(&node.subz);
         self.slot_tys = match (then_term, else_term) {
             (true, false) => after_else,
             (false, true) => after_then,
             (false, false) => self.join_slot_tys(&after_then, &after_else),
             (true, true) => after_else,
         };
-        Ok(crate::ir::boxed(node))
+        Ok(draft::boxed(node))
     }
 
     fn parse_while_expr(&mut self, policy: &chain_policy::ChainPolicy) -> Ret<Box<FitIR>> {
@@ -1249,17 +1247,7 @@ impl Syntax {
         // runs a second pass ONLY when an outer slot degrades to Dynamic
         // (homogeneous loops like `sum += i` / `p = Point {..}` finish in 1
         // pass with zero degradation).
-        let start_cursor = self.cursor.pos();
-        let start_symbols = self.symbols.clone();
-        let start_slot_used = self.slot_used.clone();
-        let start_libs = self.libs.clone();
-        let start_local_alloc = self.local_alloc;
-        let start_local_max = self.local_max;
-        let start_source_map = self.emit.source_map.clone();
-        let start_warnings_len = self.emit.warnings.len();
-        let start_hygiene = self.hygiene;
-        let start_splice_early = self.splice_ctx.as_ref().map(|c| c.borrow().early_count);
-
+        let start = self.checkpoint();
         let mut loop_entry_tys = self.slot_tys.clone();
         let max_passes = self.slots.len() + 2;
         for pass in 0..max_passes {
@@ -1267,8 +1255,8 @@ impl Syntax {
             // Same `{`-is-a-block arbitration as `if` (see parse_if_expr).
             let cond = self.with_cond_block_ctx(true, |s| s.parse_required_item(policy))?;
             cond.checkretval()?;
-            let body = self
-                .with_loop_scope(|s| Ok(crate::ir::boxed(s.parse_group_block(false, policy)?)))?;
+            let body =
+                self.with_loop_scope(|s| Ok(draft::boxed(s.parse_group_block(false, policy)?)))?;
             let joined = self.join_slot_tys(&loop_entry_tys, &self.slot_tys);
             if self.slot_tys_same_state(&loop_entry_tys, &joined) || pass + 1 == max_passes {
                 self.slot_tys = joined;
@@ -1277,27 +1265,16 @@ impl Syntax {
             // Outer unannotated slot(s) degraded to Dynamic — rewind and
             // re-parse with the degraded entry types so the body sees Dynamic.
             loop_entry_tys = joined;
-            self.cursor.set_pos(start_cursor);
-            self.symbols = start_symbols.clone();
-            self.slot_used = start_slot_used.clone();
-            self.libs = start_libs.clone();
-            self.local_alloc = start_local_alloc;
-            self.local_max = start_local_max;
-            self.emit.source_map = start_source_map.clone();
-            self.emit.warnings.truncate(start_warnings_len);
-            self.hygiene = start_hygiene;
-            if let (Some(ctx), Some(cnt)) = (&self.splice_ctx, start_splice_early) {
-                ctx.borrow_mut().early_count = cnt;
-            }
+            self.restore_checkpoint(&start);
         }
         unreachable!()
     }
 
     fn try_parse_postfix(
         &mut self,
-        left: &mut Box<FitIR>,
+        mut left: Box<FitIR>,
         policy: &chain_policy::ChainPolicy,
-    ) -> Ret<bool> {
+    ) -> Ret<(Box<FitIR>, bool)> {
         match self.cursor.peek() {
             // §8.6 (pre-M2): `.field` chains the field-access suffix onto any
             // evaluated receiver (`l[0].x`, `(e).x`, `f(k).x`, and the tail of
@@ -1305,9 +1282,9 @@ impl Syntax {
             // selector-call dispatch in `parse_identifier_expr`.
             Some(Token::Keyword(KwTy::Dot)) => {
                 self.cursor.next()?;
-                let receiver = std::mem::replace(left, push_empty());
-                *left = self.parse_field_suffix(receiver)?;
-                return Ok(true);
+                let receiver = left;
+                left = self.parse_field_suffix(receiver)?;
+                return Ok((left, true));
             }
             Some(Token::Partition('[')) => {
                 // the struct base is closed — `p[0]` /
@@ -1338,14 +1315,13 @@ impl Syntax {
                 // requires `S_k ≡ K`, zero implicit cast) and list index check.
                 let recv_l1 = self.l1_of(left.as_ref());
                 self.check_container_index_read(&recv_l1, key.as_ref(), "index access")?;
-                let receiver = std::mem::replace(left, push_empty());
-                *left = crate::ir::boxed(IRNodeDouble {
-                    hrtv: true,
+                let receiver = left;
+                left = draft::boxed(IRNodeDouble {
                     inst: Bytecode::ITEMGET,
                     subx: receiver,
                     suby: key,
                 });
-                return Ok(true);
+                return Ok((left, true));
             }
             Some(Token::Keyword(
                 kw @ (KwTy::Assign | KwTy::AsgAdd | KwTy::AsgSub | KwTy::AsgMul | KwTy::AsgDiv),
@@ -1354,16 +1330,16 @@ impl Syntax {
                 self.cursor.next()?;
                 let value = self.parse_required_item(policy)?;
                 value.checkretval()?;
-                *left = if let Some(name) = Self::assign_target_name(left.as_ref()) {
+                left = if let Some(name) = Self::assign_target_name(left.as_ref()) {
                     match token {
                         Token::Keyword(KwTy::Assign) => self.save_local(&name, value)?,
                         _ => self.assign_local(&name, value, token)?,
                     }
-                } else if let Some(field) = Self::assign_field_target(left.as_ref()) {
+                } else if let FitIR::Ext(FitExt::FieldRead(read)) = *left {
                     // `p.x = v` / `p.x += v`: the target is a
                     // value-form struct field read — patch (fixed) or rebuild
                     // (varlen) on the slot, exact-width checked.
-                    self.assign_field(field, value, token)?
+                    self.assign_field(read.field, value, token)?
                 } else if let Some((receiver, index)) = Self::assign_item_target(left.as_ref()) {
                     // `l[i] = v` / `l[i][j] = v` / `l[i] += v`: the target is the
                     // ITEMGET built by the `[` postfix; locals above stay PUT/XOP.
@@ -1380,7 +1356,7 @@ impl Syntax {
                 } else {
                     return fail!("assign statement format invalid");
                 };
-                return Ok(true);
+                return Ok((left, true));
             }
             Some(Token::Keyword(KwTy::As)) => {
                 self.cursor.next()?;
@@ -1400,11 +1376,11 @@ impl Syntax {
                             "`as ref {name}`: '{name}' is not a declared struct in scope"
                         )));
                     };
-                    let taken = std::mem::replace(left, push_empty());
+                    let taken = left;
                     let src_l1 = self.l1_of(taken.as_ref());
                     let node = self.build_ref_struct_decode(taken, schema, &src_l1)?;
-                    *left = node;
-                    return Ok(true);
+                    left = node;
+                    return Ok((left, true));
                 }
                 let token = self.cursor.next()?;
                 // `e as list<T>` /
@@ -1436,22 +1412,21 @@ impl Syntax {
                             l1_desc(&target_l1)
                         )));
                     }
-                    let node = std::mem::replace(left, push_empty());
-                    *left = crate::ir::boxed(IRNodeTyped::new(true, node, target_l1));
-                    return Ok(true);
+                    let node = left;
+                    left = draft::boxed(Convert::retype(node, target_l1));
+                    return Ok((left, true));
                 }
                 // `q as list`: zero-instruction live Rc alias to
                 // the backing list of a reference-form struct.
                 if token == Token::Keyword(KwTy::List) {
                     match self.l1_of(left.as_ref()) {
                         crate::ir::L1Ty::RefStruct(_) => {
-                            let node = std::mem::replace(left, push_empty());
-                            *left = crate::ir::boxed(IRNodeTyped::new(
-                                true,
+                            let node = left;
+                            left = draft::boxed(Convert::retype(
                                 node,
                                 crate::ir::L1Ty::Scalar(ValueTy::Compo),
                             ));
-                            return Ok(true);
+                            return Ok((left, true));
                         }
                         crate::ir::L1Ty::Struct(s) => {
                             return Err(self.err_here(format!(
@@ -1473,11 +1448,11 @@ impl Syntax {
                 if let Some(name) = token.ident_text()
                     && let Some(schema) = self.struct_schema(name)
                 {
-                    let taken = std::mem::replace(left, push_empty());
+                    let taken = left;
                     let src_l1 = self.l1_of(taken.as_ref());
                     let (node, _l1) = self.build_struct_conversion(taken, schema, &src_l1)?;
-                    *left = node;
-                    return Ok(true);
+                    left = node;
+                    return Ok((left, true));
                 }
                 let Some(target_ty) = Self::parse_scalar_value_ty(&token) else {
                     return fail!("<as> expression format invalid");
@@ -1486,17 +1461,17 @@ impl Syntax {
                 // zero-instruction identity erasure; `q as bytes` on a ref struct
                 // freezes it to framed bytes.
                 if target_ty == ValueTy::Bytes {
-                    let src = self.l1_of(left);
+                    let src = self.l1_of(&left);
                     if let L1Ty::Struct(schema) | L1Ty::RefStruct(schema) = &src {
-                        let node = std::mem::replace(left, push_empty());
-                        *left = self.plan_guard(
+                        let node = left;
+                        left = self.plan_guard(
                             node,
                             L1Ty::Struct(schema.clone()),
                             GuardSite::Erase,
                             AsDecodeStrength::Retype,
                             self.value_decode_source(&src),
                         )?;
-                        return Ok(true);
+                        return Ok((left, true));
                     }
                 }
                 Self::check_literal_as_cast(left.as_ref(), target_ty, policy)
@@ -1513,10 +1488,10 @@ impl Syntax {
                     None => false,
                 };
                 if !already_cast_to_target {
-                    let node = std::mem::replace(left, push_empty());
-                    *left = Self::build_cast_node(node, target_ty);
+                    let node = left;
+                    left = Self::build_cast_node(node, target_ty);
                 }
-                return Ok(true);
+                return Ok((left, true));
             }
             Some(Token::Keyword(KwTy::Is)) => {
                 self.cursor.next()?;
@@ -1527,7 +1502,7 @@ impl Syntax {
                     is_not = true;
                     token = self.cursor.next()?;
                 }
-                let source = std::mem::replace(left, push_empty());
+                let source = left;
                 // `is` checks runtime tags only
                 // (`TLIST` / `TMAP`); generic `is list<T>` / `is map<K, V>` /
                 // `is tuple<...>` cannot be tested at runtime.
@@ -1588,12 +1563,12 @@ impl Syntax {
                 if is_not {
                     node = push_single(Bytecode::NOT, node);
                 }
-                *left = node;
-                return Ok(true);
+                left = node;
+                return Ok((left, true));
             }
             _ => {}
         }
-        Ok(false)
+        Ok((left, false))
     }
 
     fn peek_binary_operator(&self) -> Option<OpTy> {
@@ -1606,16 +1581,11 @@ impl Syntax {
     }
 
     fn assign_target_name(node: &FitIR) -> Option<String> {
+        let node = draft::strip_operand_facts(node);
         if let Some(ir) = node.as_param1() {
             return Some(ir.as_text().clone());
         }
         node.as_leaf().map(|ir| ir.as_text().clone())
-    }
-
-    /// A value-form struct field read as an assignment target (`p.x = v`):
-    /// recognized by the [`IRNodeFieldRead`] wrapper the field access built.
-    fn assign_field_target(node: &FitIR) -> Option<IRNodeFieldRead> {
-        node.as_field_read().cloned()
     }
 
     /// `l[i] = v` (and `l[i][j] = v`, `b[i] = v`, `m[k] = v`): the assignment
@@ -1641,8 +1611,7 @@ impl Syntax {
         index: Box<FitIR>,
         value: Box<FitIR>,
     ) -> Box<FitIR> {
-        crate::ir::boxed(IRNodeTriple {
-            hrtv: true,
+        draft::boxed(IRNodeTriple {
             inst: Bytecode::ITEMSET,
             subx: receiver,
             suby: index,
@@ -1671,7 +1640,7 @@ impl Syntax {
     /// each child). Receiver and index are duplicated on the runtime stack via
     /// `DUPN`, not re-evaluated. The trailing `POP` discards the container the
     /// `ITEMSET` write leaves, so the whole form has no return value; the raw
-    /// fragment's `hasretval=false` is honest because this explicit successor
+    /// fragment's `return_value=false` is honest because this explicit successor
     /// drops its result. Plain `l[i] = v` / `item_set(...)` still return the
     /// receiver container (F10) — only the compound form is a statement. The
     /// arithmetic reuses the interpreter's ADD/XOP path: mixed uint widths
@@ -1685,13 +1654,11 @@ impl Syntax {
         value: Box<FitIR>,
         op: Token,
     ) -> Ret<Box<FitIR>> {
-        Ok(boxed(Compound {
-            op: Self::compound_op(op)?.bytecode(),
-            kind: CompoundKind::Item {
-                value,
-                receiver,
-                index,
-            },
+        Ok(boxed(ItemUpdate {
+            op: Self::compound_op(op)?,
+            value,
+            receiver,
+            index,
         }))
     }
 
@@ -1836,7 +1803,7 @@ impl Syntax {
             }
         }
 
-        Ok(crate::ir::boxed(IRNodeTyped::construction(
+        Ok(draft::boxed(Construct::new(
             L1Ty::Struct(schema),
             fields,
             self.structs.guard_level.b2_assembly(),
@@ -1988,7 +1955,7 @@ impl Syntax {
                 }
             }
         }
-        Ok(crate::ir::boxed(IRNodeTyped::construction(
+        Ok(draft::boxed(Construct::new(
             L1Ty::RefStruct(schema),
             subs,
             false,
@@ -2029,12 +1996,6 @@ impl Syntax {
                 (ValueTy::Bytes, crate::ir::L1Ty::Struct(inner_schema))
             }
         };
-        let read: Box<FitIR> = crate::ir::boxed(IRNodeDouble {
-            hrtv: true,
-            inst: Bytecode::ITEMGET,
-            subx: left.clone(),
-            suby: push_num(idx as u128),
-        });
         // C10/D14-a: the schema caps a struct at `MAX_STRUCT_FIELDS`
         // (128) fields, so a reference-form slot index always fits `u8` — the
         // `as u8` below can no longer silently truncate. Emission unchanged.
@@ -2043,17 +2004,19 @@ impl Syntax {
             "ref field index {idx} exceeds u8: the schema field-count gate should have \
              rejected the declaration"
         );
-        Ok(crate::ir::boxed(IRNodeFieldRead {
-            span: self.cursor.consumed_name_span(&name),
-            path: vec![name],
-            read,
-            base: left,
-            off: 0,
-            len: 0,
-            leaf,
-            is_var: false,
-            base_kind: crate::ir::FieldBaseKind::RefItem(idx as u8),
-            l1,
+        Ok(boxed(FieldRead {
+            cache: Expansion::default(),
+            field: FieldAccess {
+                span: self.cursor.consumed_name_span(&name),
+                path: vec![name],
+                base: left,
+                off: 0,
+                len: 0,
+                leaf,
+                is_var: false,
+                base_kind: crate::ir::FieldBaseKind::RefItem(idx as u8),
+                l1,
+            },
         }))
     }
 
@@ -2066,48 +2029,23 @@ impl Syntax {
         schema: std::rc::Rc<StructSchema>,
         name: String,
     ) -> Ret<Box<FitIR>> {
-        // Layout offsets alone cannot recover the source path after flattening.
-        let mut path = left
-            .as_field_read()
-            .map_or_else(Vec::new, |f| f.path.clone());
-        path.push(name.clone());
-        // Nested-hop flattening (nested value read): when the receiver is
-        // itself a nested-struct read, the new leaf composes onto the SAME
-        // base at the summed offset — single CUT/BUFSET at the leaf.
-        // For `q.a.x` where `q` is `ref Rect`, `left` is `RefItem(ref_idx)` or
-        // `RefNested { ref_idx }`: the read receiver is `ITEMGET(q, ref_idx)`
-        // and write-back stays `RefNested { ref_idx }` with `base = q`.
-        let (base_off, read_recv, write_base, base_kind) = match left.as_field_read() {
-            Some(f) => match f.base_kind {
-                crate::ir::FieldBaseKind::RefItem(ref_idx) => (
-                    0usize,
-                    f.read.clone(),
-                    f.base.clone(),
-                    crate::ir::FieldBaseKind::RefNested { ref_idx },
-                ),
-                crate::ir::FieldBaseKind::RefNested { ref_idx } => (
-                    f.off as usize,
-                    crate::ir::boxed(IRNodeDouble {
-                        hrtv: true,
-                        inst: Bytecode::ITEMGET,
-                        subx: f.base.clone(),
-                        suby: push_num(ref_idx as u128),
-                    }) as Box<FitIR>,
-                    f.base.clone(),
-                    crate::ir::FieldBaseKind::RefNested { ref_idx },
-                ),
-                _ => {
-                    let b = f.base.clone();
-                    let k = Self::field_base_kind(b.as_ref());
-                    (f.off as usize, b.clone(), b, k)
-                }
-            },
-            None => {
-                let b = left.clone();
-                let k = Self::field_base_kind(b.as_ref());
-                (0usize, b.clone(), b, k)
+        // Flatten nested accesses onto the original receiver. Reference
+        // fields retain the cell index for both reads and write-back.
+        let (mut path, base_off, base, base_kind) = match *left {
+            FitIR::Ext(FitExt::FieldRead(read)) => {
+                let f = read.field;
+                let kind = match f.base_kind {
+                    FieldBaseKind::RefItem(ref_idx) => FieldBaseKind::RefNested { ref_idx },
+                    k => k,
+                };
+                (f.path, usize::from(f.off), f.base, kind)
+            }
+            _ => {
+                let kind = Self::field_base_kind(&left);
+                (Vec::new(), 0, left, kind)
             }
         };
+        path.push(name.clone());
         let target = schema.lookup_path(&[name.clone()]).ok_or_else(|| {
             self.err_here(format!(
                 "no field '{name}' on struct '{}' (fields: {})",
@@ -2120,124 +2058,57 @@ impl Syntax {
                     .join(", ")
             ))
         })?;
-        let base = read_recv;
-        match target {
-            crate::ir::PathTarget::Leaf(leaf) => {
-                let off = (base_off + leaf.offset) as u16;
-                let len = leaf.size as u16;
-                let read: Box<FitIR> = match leaf.ty {
-                    // D-S17 u8: `recv; PU8 ost; BYTE` (3 instructions).
-                    ValueTy::U8 => crate::ir::boxed(IRNodeDouble {
-                        hrtv: true,
-                        inst: Bytecode::BYTE,
-                        subx: base.clone(),
-                        suby: push_num(off as u128),
-                    }),
-                    // D-S17 bool: `...; BYTE; CTO Bool` (4).
-                    ValueTy::Bool => push_single_p1_hr(
-                        true,
-                        Bytecode::CTO,
-                        ValueTy::Bool as u8,
-                        crate::ir::boxed(IRNodeDouble {
-                            hrtv: true,
-                            inst: Bytecode::BYTE,
-                            subx: base.clone(),
-                            suby: push_num(off as u128),
-                        }),
-                    ),
-                    // D-S17 other fixed: `recv; PU8 ost; PU8 len; CUT; cast` (5).
-                    _ => Self::build_cast_node(
-                        crate::ir::boxed(IRNodeTriple {
-                            hrtv: true,
-                            inst: Bytecode::CUT,
-                            subx: base.clone(),
-                            suby: push_num(off as u128),
-                            subz: push_num(len as u128),
-                        }),
-                        leaf.ty,
-                    ),
-                };
-                Ok(crate::ir::boxed(IRNodeFieldRead {
-                    span: self.cursor.consumed_name_span(&name),
-                    path,
-                    read,
-                    base: write_base,
-                    off,
-                    len,
-                    leaf: leaf.ty,
-                    is_var: false,
-                    base_kind,
-                    l1: crate::ir::L1Ty::Scalar(leaf.ty),
-                }))
-            }
-            crate::ir::PathTarget::Nested(nested) => {
-                let off = (base_off + nested.offset) as u16;
-                let read = crate::ir::boxed(IRNodeTriple {
-                    hrtv: true,
-                    inst: Bytecode::CUT,
-                    subx: base.clone(),
-                    suby: push_num(off as u128),
-                    subz: push_num(nested.size as u128),
-                });
-                Ok(crate::ir::boxed(IRNodeFieldRead {
-                    span: self.cursor.consumed_name_span(&name),
-                    path,
-                    read,
-                    base,
-                    off,
-                    len: nested.size as u16,
-                    leaf: ValueTy::Bytes,
-                    is_var: false,
-                    base_kind,
-                    l1: crate::ir::L1Ty::Struct(nested.schema),
-                }))
-            }
-            crate::ir::PathTarget::VarField { var_index } => {
-                let read = self.build_var_field_read(base.clone(), &schema, var_index)?;
-                // Varlen metadata rides off/len: `off` = var_index (prefix
-                // walk depth), `len` = the fixed head width (the write's
-                // static cursor seed).
-                let head = match &schema.layout {
-                    StructLayout::Varlen { head, .. } => *head as u16,
-                    _ => 0,
-                };
-                Ok(crate::ir::boxed(IRNodeFieldRead {
-                    span: self.cursor.consumed_name_span(&name),
-                    path,
-                    read,
-                    base,
-                    off: var_index as u16,
-                    len: head,
-                    leaf: ValueTy::Bytes,
-                    is_var: true,
-                    base_kind,
-                    l1: crate::ir::L1Ty::Scalar(ValueTy::Bytes),
-                }))
-            }
-        }
+        let (off, len, leaf, is_var, l1) = match target {
+            PathTarget::Leaf(leaf) => (
+                (base_off + leaf.offset) as u16,
+                leaf.size as u16,
+                leaf.ty,
+                false,
+                L1Ty::Scalar(leaf.ty),
+            ),
+            PathTarget::Nested(nested) => (
+                (base_off + nested.offset) as u16,
+                nested.size as u16,
+                ValueTy::Bytes,
+                false,
+                L1Ty::Struct(nested.schema),
+            ),
+            PathTarget::VarField { var_index } => (
+                var_index as u16,
+                Self::var_field_head(&schema)?,
+                ValueTy::Bytes,
+                true,
+                L1Ty::Scalar(ValueTy::Bytes),
+            ),
+        };
+        let temps = if !is_var {
+            0
+        } else if off == 0 {
+            2
+        } else {
+            4
+        };
+        Ok(boxed(FieldRead {
+            field: FieldAccess {
+                span: self.cursor.consumed_name_span(&name),
+                path,
+                base,
+                off,
+                len,
+                leaf,
+                is_var,
+                base_kind,
+                l1,
+            },
+            cache: self.reserve_expansion(temps)?,
+        }))
     }
 
-    /// Varlen field read (value-form varlen field read, V4 prefix chain): the
-    /// dynamic offset crosses `var_index` len8 frames before the field. The
-    /// walk keeps its cursor in a compiler temp slot; the receiver is
-    /// evaluated once (`DUP; PUT buf`). The `CBYTES` tail is the field's
-    /// `cast(bytes)` (identity on the slice, kept per the 5-instruction
-    /// fixed-leaf shape).
-    fn build_var_field_read(
-        &mut self,
-        base: Box<FitIR>,
-        schema: &StructSchema,
-        var_index: usize,
-    ) -> Ret<Box<FitIR>> {
+    fn var_field_head(schema: &StructSchema) -> Ret<u16> {
         let StructLayout::Varlen { head, .. } = &schema.layout else {
             return fail!("internal: varlen field read on a fixed schema");
         };
-        let plan = FrameRead {
-            base,
-            head: *head as u16,
-            index: var_index as u16,
-        };
-        self.plan_typed(TypedOp::FrameRead(plan), Some(L1Ty::Scalar(ValueTy::Bytes)))
+        Ok(*head as u16)
     }
 
     /// Field assignment: plain `p.x = v` patches the slot's
@@ -2246,7 +2117,7 @@ impl Syntax {
     /// D-S16 (RHS first) with the D-S17 read in place.
     fn assign_field(
         &mut self,
-        field: IRNodeFieldRead,
+        mut field: FieldAccess,
         value: Box<FitIR>,
         op: Token,
     ) -> Ret<Box<FitIR>> {
@@ -2272,20 +2143,21 @@ impl Syntax {
         }
         // Reference-form direct field write (`q.x = v` / `q.x += v`) and
         // nested value-form field write inside a ref (`q.a.x = v` / `q.a.x += v`).
-        let place = match field.base_kind {
-            FieldBaseKind::Slot(slot) => FieldPlace::Slot(slot),
-            FieldBaseKind::RefItem(index) | FieldBaseKind::RefNested { ref_idx: index } => {
-                FieldPlace::Reference {
-                    receiver: field.base,
-                    index,
-                    nested: matches!(field.base_kind, FieldBaseKind::RefNested { .. }),
-                }
+        match field.base_kind {
+            // A slot write selects its destination at compile time. The
+            // expansion may replace GET K by GET0 or read the slot more
+            // than once. There is no unique immediate to patch afterwards.
+            FieldBaseKind::Slot(slot)
+                if field
+                    .base
+                    .as_operand_facts()
+                    .is_some_and(|f| !f.uses.is_empty()) =>
+            {
+                self.emit.references.record_erased(&field.base);
+                field.base = push_local_get(slot, String::new());
             }
-            FieldBaseKind::ItemGet => {
-                let Some((receiver, index)) = Self::assign_item_target(&field.base) else {
-                    return fail!("field assignment needs a variable or container item receiver");
-                };
-                FieldPlace::Item { receiver, index }
+            FieldBaseKind::ItemGet if !matches!(&*field.base, FitIR::ITEMGET(_)) => {
+                return fail!("field assignment needs a variable or container item receiver");
             }
             FieldBaseKind::Opaque => {
                 return fail!(
@@ -2293,14 +2165,12 @@ impl Syntax {
                      no storage to write back into (assign through a `var` slot)"
                 );
             }
+            _ => {}
         };
-        let operator = match op {
-            Token::Keyword(KwTy::Assign) => None,
-            op => Some(Self::compound_op(op)?),
-        };
-        if let Some(inst) = operator {
+        if op != Token::Keyword(KwTy::Assign) {
+            let inst = Self::compound_op(op)?;
             if field.is_var {
-                if matches!(place, FieldPlace::Item { .. }) {
+                if matches!(field.base_kind, FieldBaseKind::ItemGet) {
                     return fail!(
                         "compound assignment on a variable-length (`bytes`) struct field is \
                          not a numeric operation"
@@ -2332,31 +2202,33 @@ impl Syntax {
                     field.leaf.name()
                 )));
             }
+            return Ok(boxed(FieldUpdate {
+                field,
+                value,
+                op: inst,
+                cache: Expansion::default(),
+            }));
         }
-        let plan = FieldWrite {
-            place,
-            span: field.span,
-            path: field.path,
-            off: field.off,
-            len: field.len,
-            variable: field.is_var,
-            leaf: field.leaf,
-            operator,
-            value,
+        let temps = if !field.is_var {
+            0
+        } else if matches!(field.base_kind, FieldBaseKind::ItemGet) {
+            7
+        } else {
+            4
         };
-        self.plan_typed(TypedOp::FieldWrite(plan), None)
+        Ok(boxed(FieldWrite {
+            field,
+            value,
+            cache: self.reserve_expansion(temps)?,
+        }))
     }
 
-    fn plan_typed(&mut self, op: TypedOp, result: Option<L1Ty>) -> Ret<Box<FitIR>> {
+    fn reserve_expansion(&mut self, count: u8) -> Ret<Expansion> {
         let start = self.local_alloc;
-        for _ in 0..op.temporaries() {
+        for _ in 0..count {
             self.alloc_temp_slot()?;
         }
-        Ok(boxed(IRNodeTyped {
-            hrtv: result.is_some(),
-            l1: result.unwrap_or(L1Ty::Unknown),
-            node: TypedOperand::new(op, start..self.local_alloc),
-        }))
+        Ok(Expansion::new(start..self.local_alloc))
     }
 
     /// The frame size must be known before ALLOC. Reserve in source order,
@@ -2375,19 +2247,22 @@ impl Syntax {
         ) {
             return Err(self.err_here("internal: guard target must be a struct or typed container"));
         }
-        let plan = GuardPlan {
+        let l1 = match site {
+            GuardSite::Entry => L1Ty::Unknown,
+            GuardSite::Erase => L1Ty::Scalar(ValueTy::Bytes),
+            _ => target.clone(),
+        };
+        let mut plan = Convert {
             value,
             target,
             site,
             strength,
             source,
+            l1,
+            cache: Expansion::default(),
         };
-        let result = match site {
-            GuardSite::Entry => None,
-            GuardSite::Erase => Some(L1Ty::Scalar(ValueTy::Bytes)),
-            _ => Some(plan.target.clone()),
-        };
-        self.plan_typed(TypedOp::Guard(plan), result)
+        plan.cache = self.reserve_expansion(plan.temporaries())?;
+        Ok(boxed(plan))
     }
 
     /// `l as ref Point`: same-name `ref Point` is a
@@ -2577,12 +2452,12 @@ impl Syntax {
         }
     }
 
-    pub(crate) fn build_cast_node(left: Box<FitIR>, ty: ValueTy) -> Box<FitIR> {
+    pub(crate) fn build_cast_node<X>(left: Box<IR<X>>, ty: ValueTy) -> Box<IR<X>> {
         if let Some(inst) = crate::ir::cast_opcode(ty) {
             push_single(inst, left)
         } else {
             debug_assert!(matches!(ty, ValueTy::Bool | ValueTy::Address));
-            push_single_p1_hr(true, Bytecode::CTO, ty as u8, left)
+            push_single_p1(Bytecode::CTO, ty as u8, left)
         }
     }
 
@@ -2614,7 +2489,7 @@ impl Syntax {
     fn build_is_node(subx: Box<FitIR>, ty: ValueTy) -> Box<FitIR> {
         match ty {
             ValueTy::Nil => push_single(Bytecode::TNIL, subx),
-            _ => push_single_p1_hr(true, Bytecode::TIS, ty as u8, subx),
+            _ => push_single_p1(Bytecode::TIS, ty as u8, subx),
         }
     }
 

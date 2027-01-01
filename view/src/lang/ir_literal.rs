@@ -267,9 +267,20 @@ fn ir_cast_operand_recovery_value<X>(inner: &IR<X>, cast_target: ValueTy) -> Opt
         return Some(Value::U16(u16::from_be_bytes(param2.para)));
     }
     if let Some(params) = inner.as_params()
-        && matches!(params.inst, PBUF | PBUFL)
+        && params.inst == PBUF
     {
         let data = decode_pbuf_params_borrow(params)?;
+        // Only the shortest big-endian form emitted by push_num is a
+        // numeric literal. Preserve explicit byte casts, including leading
+        // zeroes and values that would recompile to P0..3, PU8 or PU16.
+        if data.first() == Some(&0)
+            || !matches!(
+                (data.len(), cast_target),
+                (3..=4, ValueTy::U32) | (5..=8, ValueTy::U64) | (9..=16, ValueTy::U128)
+            )
+        {
+            return None;
+        }
         let n = decode_be_uint_payload_u128(data)?;
         return u128_to_scalar_value(n, cast_target);
     }
@@ -298,6 +309,18 @@ pub fn ir_recovered_literal<X>(
             }
             return ir_recovered_literal_from_value(v);
         }
+        // In particular, CBYTES of a printable number is still an
+        // operation. Replacing it by the resulting string loses the cast.
+        return None;
+    }
+    if let Some(cast) = node.as_param1_single()
+        && !(cast.inst == CTO
+            && cast.para == ValueTy::Address as u8
+            && cast.subx.opcode() == Some(PBUF))
+    {
+        // Only the canonical address constructor is literal syntax.
+        // A conversion to bool must survive even for a known operand.
+        return None;
     }
 
     let v = ir_literal_value(node, policy).ok()??;

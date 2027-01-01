@@ -93,9 +93,6 @@ pub(crate) fn body_needs_divmod(
         ew: &[u32],
         policy: &chain_policy::ChainPolicy,
     ) -> bool {
-        if let Some(w) = n.as_wrap_one() {
-            return walk(&*w.node, slot, slotw, ew, policy);
-        }
         if let Ok(op) = Bytecode::try_from_u8(n.bytecode()) {
             match op {
                 Bytecode::DIV | Bytecode::MOD => {
@@ -146,7 +143,7 @@ pub(crate) fn body_needs_divmod(
                 // does not descend into IRNodeBytecodes), so the DIV arm
                 // above cannot see it. The receiver GET names the slot;
                 // its fixed element width decides.
-                Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
+                Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
                     if let Some((_value, recv, _index, aop)) = compound_assign_parts(n)
                         && aop == Bytecode::DIV
                         && let Some(i) = slot_get_index(recv, policy)
@@ -192,9 +189,6 @@ pub(crate) fn body_needs_u256(
         ew: &[u32],
         policy: &chain_policy::ChainPolicy,
     ) -> bool {
-        if let Some(w) = n.as_wrap_one() {
-            return walk(&*w.node, slot, slotw, ew, policy);
-        }
         if let Ok(op) = Bytecode::try_from_u8(n.bytecode()) {
             match op {
                 // mul_add / mul_sub: the 256-bit intermediate is lowered
@@ -283,9 +277,6 @@ pub(crate) fn body_routine_site_counts(
         acc: &mut (usize, usize, usize),
         policy: &chain_policy::ChainPolicy,
     ) {
-        if let Some(w) = n.as_wrap_one() {
-            return walk(&*w.node, slot, slotw, ew, acc, policy);
-        }
         if let Ok(op) = Bytecode::try_from_u8(n.bytecode()) {
             match op {
                 // mul_add / mul_sub lower one mul_wide at EVERY width
@@ -451,9 +442,6 @@ pub(crate) fn body_u128_mul_site_count(
         acc: &mut usize,
         policy: &chain_policy::ChainPolicy,
     ) {
-        if let Some(w) = n.as_wrap_one() {
-            return walk(&*w.node, slot, slotw, ew, acc, policy);
-        }
         if let Ok(op) = Bytecode::try_from_u8(n.bytecode()) {
             match op {
                 // the eval.rs u128 route fires for the common width 128
@@ -491,7 +479,7 @@ pub(crate) fn body_u128_mul_site_count(
                 // element slot (children() does not descend into
                 // IRNodeBytecodes, so the fragment's MUL is only visible
                 // here — same shape as body_needs_divmod's arm)
-                Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
+                Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
                     if let Some((_value, recv, _index, aop)) = compound_assign_parts(n)
                         && aop == Bytecode::MUL
                         && let Some(i) = slot_get_index(recv, policy)
@@ -544,9 +532,6 @@ pub(crate) fn body_u128_mul_site_count(
 /// reserves one 4-slot park area per level on the deepest FIN chain.
 pub(crate) fn fin_nesting_depth(nodes: &[Box<FitIR>]) -> usize {
     fn walk(n: &FitIR) -> usize {
-        if let Some(w) = n.as_wrap_one() {
-            return walk(&*w.node);
-        }
         let child = children(n).into_iter().map(walk).max().unwrap_or(0);
         let is_fin = Bytecode::try_from_u8(n.bytecode())
             .map(|op| {
@@ -681,9 +666,6 @@ pub(crate) fn join_slot_widths(
         rf: &mut ReadFaces,
         policy: &chain_policy::ChainPolicy,
     ) {
-        if let Some(wr) = node.as_wrap_one() {
-            return walk(&*wr.node, slot, w, ew, dw, land, rf, policy);
-        }
         let grow = |w: &mut Vec<u8>, idx: usize| {
             while w.len() <= idx {
                 w.push(0);
@@ -742,10 +724,7 @@ pub(crate) fn join_slot_widths(
                 // width; see the DynW doc)
                 Bytecode::CBYTES => {
                     if let Some(p) = node.as_single() {
-                        let mut inner: &FitIR = &*p.subx;
-                        while let Some(wr) = inner.as_wrap_one() {
-                            inner = &*wr.node;
-                        }
+                        let inner = &*p.subx;
                         if let Some(idx) = slot_get_index(inner, policy)
                             && matches!(slot.get(idx as usize), Some(SlotTy::Int))
                         {
@@ -804,9 +783,6 @@ pub(crate) fn join_slot_widths(
         ew: &[u32],
         policy: &chain_policy::ChainPolicy,
     ) -> u8 {
-        if let Some(wr) = node.as_wrap_one() {
-            return expr_w(&*wr.node, slot, w, ew, policy);
-        }
         // A `nil` literal contributes NO width to its slot: a slot whose
         // only write is `nil` stays at the "no write seen" code (which
         // resolves to the legacy u64 width), and a nil mixed with a real
@@ -891,11 +867,7 @@ pub(crate) fn join_slot_widths(
     // the byte boundary, so a DIRECT slot read there (`var v = x`) makes x's
     // width observable (and, if x is the mixed slot, divergent).
     fn direct_read(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Option<usize> {
-        let mut n = node;
-        while let Some(wr) = n.as_wrap_one() {
-            n = &*wr.node;
-        }
-        slot_get_index(n, policy).map(|i| i as usize)
+        slot_get_index(node, policy).map(|i| i as usize)
     }
     /// `(target slot, stored-width root, shadow floor)`: the node whose static
     /// width IS the width the store lands, plus the runtime shadow's lower
@@ -914,9 +886,6 @@ pub(crate) fn join_slot_widths(
         shifts: &mut Vec<(&'a IRNodeDouble, Option<&'a FitIR>)>,
         policy: &chain_policy::ChainPolicy,
     ) {
-        if let Some(wr) = node.as_wrap_one() {
-            return collect_obs(&*wr.node, slot, land, writes, views, shifts, policy);
-        }
         if let Ok(op) = Bytecode::try_from_u8(node.bytecode()) {
             match op {
                 Bytecode::PUT => {
@@ -950,10 +919,7 @@ pub(crate) fn join_slot_widths(
                 }
                 Bytecode::CBYTES => {
                     if let Some(p) = node.as_single() {
-                        let mut inner: &FitIR = &*p.subx;
-                        while let Some(wr) = inner.as_wrap_one() {
-                            inner = &*wr.node;
-                        }
+                        let inner = &*p.subx;
                         let idx = slot_get_index(inner, policy)
                             .map(|i| i as usize)
                             .filter(|i| matches!(slot.get(*i), Some(SlotTy::Int)));
@@ -1247,18 +1213,12 @@ pub(crate) fn node_int_width_with(
     // The generic core mirrors node_int_width's GET/XOP lookups; rather
     // than duplicating the whole match, reuse it through a tiny adapter:
     // both entry points differ ONLY in how they read a slot's width.
-    if let Some(w) = node.as_wrap_one() {
-        return node_int_width_with(&*w.node, slot, slotw, policy);
-    }
     // struct wrapper transparency — a field read's width is its
     // ITEMGET subtree's width (the receiver list slot's fixed element
     // width, i.e. the struct's field width); a creation/retyping sideband
     // views as its inner node.
-    if let Some(n) = node.as_typed() {
-        return node_int_width_with(&*n.node, slot, slotw, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return node_int_width_with(&*f.read, slot, slotw, policy);
+    if let Some(inner) = node.expanded() {
+        return node_int_width_with(inner, slot, slotw, policy);
     }
     let Ok(op) = Bytecode::try_from_u8(node.bytecode()) else {
         return None;
@@ -1519,10 +1479,12 @@ pub(crate) fn node_int_width_generic(
             let n = node.as_param1_single()?;
             node_int_width_with(&*n.subx, slot, slotw, policy)
         }
-        IRBLOCK | IRBLOCKR | IRLIST => {
+        IRBLOCKR | IRLISTR => {
             let arr = node.as_array()?;
             match arr.subs.last() {
-                Some(last) if last.hasretval() => node_int_width_with(&**last, slot, slotw, policy),
+                Some(last) if last.return_value() => {
+                    node_int_width_with(&**last, slot, slotw, policy)
+                }
                 _ => None,
             }
         }
@@ -1579,9 +1541,6 @@ pub(crate) fn body_sqrt_site_counts(
         acc: &mut (usize, usize, usize, usize),
         policy: &chain_policy::ChainPolicy,
     ) {
-        if let Some(w) = n.as_wrap_one() {
-            return walk(&*w.node, slot, slotw, ew, acc, policy);
-        }
         if let Ok(op) = Bytecode::try_from_u8(n.bytecode())
             && matches!(op, Bytecode::SQRT | Bytecode::SQRTUP)
         {

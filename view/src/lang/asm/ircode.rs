@@ -40,9 +40,15 @@ fn print_node(
     out: &mut String,
     hosts: vmwire::catalog::HostInterface,
 ) -> Ret<()> {
-    let (inst, imm, kids) = ir_parts(node)?;
+    let inst = node.opcode().expect("VmIR has no extensions");
+    let imm = match node {
+        IR::IRBYTECODE(n) => n.codes.as_slice(),
+        IR::IRLEAVE { depth, .. } => std::slice::from_ref(depth),
+        _ => node.operands(),
+    };
+    let kids = node.children();
     if inst == IRBYTECODE {
-        let inner = disassemble_bytecode_for(&imm, hosts)?;
+        let inner = disassemble_bytecode_for(imm, hosts)?;
         out.push_str(&format!("{}ir_bytecode {{\n", pad(indent)));
         for line in inner.lines() {
             if line.is_empty() {
@@ -53,7 +59,7 @@ fn print_node(
         out.push_str(&format!("{}}}", pad(indent)));
         return Ok(());
     }
-    if matches!(inst, IRBLOCK | IRBLOCKR | IRLIST) {
+    if matches!(inst, IRBLOCK | IRBLOCKR | IRLIST | IRLISTR) {
         out.push_str(&format!("{}{} {{\n", pad(indent), inst.metadata().intro));
         for kid in kids {
             print_node(kid, indent + 1, out, hosts)?;
@@ -65,7 +71,7 @@ fn print_node(
         return Ok(());
     }
     let intro = inst.metadata().intro;
-    let ops = print_ir_operands(inst, &imm, hosts)?;
+    let ops = print_ir_operands(inst, imm, hosts)?;
     out.push_str(&pad(indent));
     out.push_str(intro);
     if !ops.is_empty() {
@@ -92,68 +98,6 @@ fn print_node(
         }
     }
     Ok(())
-}
-
-fn ir_parts(node: &VmIR) -> Ret<(Bytecode, Vec<u8>, Vec<&VmIR>)> {
-    let mut imm = Vec::new();
-    let op = match node {
-        IR::Bytecodes(n) => {
-            imm = n.codes.clone();
-            IRBYTECODE
-        }
-        IR::Array(n) => n.inst,
-        IR::Leaf(n) => n.inst,
-        IR::Param1(n) => {
-            imm.push(n.para);
-            n.inst
-        }
-        IR::Param2(n) => {
-            imm.extend(n.para);
-            n.inst
-        }
-        IR::Params(n) => {
-            imm = n.para.clone();
-            n.inst
-        }
-        IR::Single(n) => n.inst,
-        IR::Double(n) => n.inst,
-        IR::Triple(n) => n.inst,
-        IR::Quad(n) => n.inst,
-        IR::Quint(n) => n.inst,
-        IR::Param1Single(n) => {
-            imm.push(n.para);
-            n.inst
-        }
-        IR::Param2Single(n) => {
-            imm.extend(n.para);
-            n.inst
-        }
-        IR::ParamsSingle(n) => {
-            imm = n.para.clone();
-            n.inst
-        }
-        IR::Param1Double(n) => {
-            imm.push(n.para);
-            n.inst
-        }
-        IR::Param1Triple(n) => {
-            imm.push(n.para);
-            n.inst
-        }
-        IR::Param1Quad(n) => {
-            imm.push(n.para);
-            n.inst
-        }
-        IR::Leave { depth, .. } => {
-            imm.push(*depth);
-            IRLEAVE
-        }
-        IR::Ext(x) => match *x {},
-        IR::Empty(_) | IR::TopStackValue(_) => {
-            return fail!("unsupported IR node for assembler print");
-        }
-    };
-    Ok((op, imm, node.children()))
 }
 
 pub fn assemble_ircode_asm(text: &str) -> Ret<Vec<u8>> {
@@ -224,17 +168,17 @@ fn emit_ir_node(
             out.extend_from_slice(&node.codes);
             Ok(out)
         }
-        IRLIST | IRBLOCK | IRBLOCKR => {
+        IRLIST | IRLISTR | IRBLOCK | IRBLOCKR => {
             cur.expect_lbrace()?;
             let mut kids = Vec::new();
-            if inst != IRLIST {
+            if matches!(inst, IRBLOCK | IRBLOCKR) {
                 blocks.push(inst);
             }
             while !matches!(cur.peek(), Some(AsmTok::RBrace) | None) {
                 kids.push(emit_ir_node(cur, depth + 1, loop_depth, blocks)?);
             }
             cur.expect_rbrace()?;
-            if inst != IRLIST {
+            if matches!(inst, IRBLOCK | IRBLOCKR) {
                 blocks.pop();
             }
             if inst == IRBLOCKR && kids.is_empty() {

@@ -1305,9 +1305,7 @@ fn validate_section_const_ty(
         crt.value
             .cast_param(ty, policy)
             .map_err(|e| c.err(format!("const '{name}': {}", e.1)))?;
-        let dummy = crate::vm::ir::push_empty();
-        let node = std::mem::replace(&mut crt.node, dummy);
-        crt.node = crate::vm::lang::cast_const_node_same_cluster(node, ty, policy)
+        crt.node = crate::vm::lang::cast_const_node_same_cluster(crt.node.clone(), ty, policy)
             .map_err(|e| c.err(format!("const '{name}': {e}")))?;
     }
     Ok(())

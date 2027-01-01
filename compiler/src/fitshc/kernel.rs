@@ -213,7 +213,7 @@ pub(super) fn compile_kernel_with_references(
     file: Option<&str>,
     structs: &super::compile_body::StructEnv,
     policy: &chain_policy::ChainPolicy,
-) -> Ret<(Vec<u8>, std::collections::BTreeMap<String, usize>)> {
+) -> Ret<(Vec<u8>, crate::ir::C9BodyRecord)> {
     // Golden C8: the container-format ceiling is NOT re-checked here —
     // the declared sizes ride into packing and the pack/verify stage rejects
     // any out-of-range value deterministically (decode's invariants /
@@ -286,7 +286,7 @@ pub(super) fn compile_kernel_with_references(
             meta.profile_byte(),
         )
         .map_err(|e| sys::Error::fault(format!("rv64im kernel '{name}': {e}")))?;
-    Ok((buf, body.references.ref_counts))
+    Ok((buf, body.references))
 }
 
 /// Tokenize raw fitsh body source (`Tokenizer::parse` with the error mapped

@@ -69,6 +69,8 @@ pub(crate) struct Lower<'a> {
     /// Peak vstack depth observed (diagnostics; drives local-bank sizing).
     pub(crate) max_depth: usize,
     pub(crate) frame_bytes: usize,
+    /// Scratch descriptors keyed by the first operand after a receiver GET.
+    pub(crate) receiver_cells: HashMap<usize, i32>,
     /// Task 7: the admitted single constant HGROW's segment count (None =
     /// no reservation; heap faces then run against a length-0 heap).
     pub(crate) heap_seg: Option<u8>,
@@ -184,6 +186,7 @@ pub(crate) struct Lower<'a> {
     /// re-read by the backedge invisibly, so dead-store elimination and
     /// forwarding-invalid timing must both stand down for them.
     pub(crate) loop_carried: Vec<bool>,
+    pub(crate) nested_write: Vec<bool>,
     /// Debug side-channel (P0 experiments): when `Some`, `stmt_one` /
     /// `stmt_list` record per-statement code-offset ranges into it.
     /// Write-only bookkeeping — no existing path reads it, so lowering
@@ -758,6 +761,7 @@ impl<'a> Lower<'a> {
             depth_err: false,
             max_depth: 0,
             frame_bytes,
+            receiver_cells: HashMap::new(),
             heap_seg: heap,
             heap_flag_off,
             heap_off,
@@ -792,6 +796,7 @@ impl<'a> Lower<'a> {
             while_spans: Vec::new(),
             zero_init_skip: vec![None; slot.len()],
             loop_carried: vec![false; slot.len()],
+            nested_write: vec![false; slot.len()],
             stmt_trace: None,
             nil_occ: nilp.occ.clone(),
             fuse: HashMap::new(),
@@ -862,14 +867,28 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A depth failure leaves placeholders on the virtual stack to preserve
+    /// operand positions. A group requiring real registers must reject them.
+    pub(crate) fn register_group_base(&self, count: usize) -> Option<usize> {
+        self.vstack
+            .len()
+            .checked_sub(count)
+            .filter(|_| !self.depth_err)
+    }
+
     pub(crate) fn push_vreg(&mut self) -> u8 {
         self.max_depth = self.max_depth.max(self.vstack.len() + 1);
         if self.vstack.len() >= self.vregs.len() {
             // Subset limit: nesting deeper than the value register pool.
             // Emission continues so diagnostics stay simple; the lowered
             // output is rejected in `lower_body_with_input` via `depth_err`.
+            // Keep every push paired with its pop. Dropping this entry
+            // would let nested expressions consume live outer operands or
+            // underflow later stack indices before the rejection.
             self.depth_err = true;
-            return self.vregs[self.vregs.len() - 1];
+            let placeholder = self.vregs.last().copied().unwrap_or(self.asm.sc1);
+            self.vstack.push(VLoc::Pool(placeholder));
+            return placeholder;
         }
         let r = self.vregs[self.vstack.len()];
         if std::env::var("RV64_INV_CHECK").is_ok() {
@@ -971,6 +990,11 @@ impl<'a> Lower<'a> {
     /// values from here on (a re-hand of either kills the fact via
     /// `kill_fwd_reg`), and S1 must not move without a kill.
     pub(crate) fn cat_top_establish(&mut self, p: u8, l: u8) {
+        if self.depth_err {
+            // A placeholder cannot establish a pointer/length invariant.
+            self.cat_top_kill();
+            return;
+        }
         if std::env::var("RV64_INV_CHECK").is_ok() {
             if p == l {
                 panic!("INV B9 arena-top fact: ptr and len registers coincide (x{p})");
@@ -1059,7 +1083,9 @@ impl<'a> Lower<'a> {
         }
         let s = slot as usize;
         let i = self.web_idx;
-        if self.loop_carried.get(s).copied().unwrap_or(false) {
+        if self.nested_write.get(s).copied().unwrap_or(false)
+            || self.loop_carried.get(s).copied().unwrap_or(false)
+        {
             return false;
         }
         // linear liveness: no read anywhere after the store

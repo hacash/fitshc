@@ -210,6 +210,7 @@ fn reset_per_block_state(state: &mut ParseState) {
     state.userfunc_signs = HashSet::new();
     state.unit_fns = Vec::new();
     state.source_maps.clear();
+    state.only_fn_source_body = None;
 }
 
 /// Block-opening phase of [`parse_top_level`]: name routing, the `{` and
@@ -1028,7 +1029,7 @@ fn parse_abstract_hook_item(state: &mut ParseState, policy: &chain_policy::Chain
     state.burn_records.push((
         state.contract_name.clone(),
         super::burn::FuncCodeTarget::Abst(aid),
-        body.parsed.references,
+        state.burn_references(body.parsed.references),
     ));
     let source_map = body.parsed.source_map;
     let abst = Abst::new(aid).compiled(body.code)?;

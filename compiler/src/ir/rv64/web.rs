@@ -98,6 +98,25 @@ pub(crate) struct Seg {
     pub(crate) init: bool,
 }
 
+/// The emitter evaluates each operand in these assignment sequences at
+/// a single position, including any writes inside a value block. Ordinary
+/// statement lists still advance once for every nested statement.
+fn native_assignment_span(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Option<usize> {
+    if node.as_item_update().is_some() {
+        return Some(5); // value, receiver, index, update, POP
+    }
+    let arr = node.as_array()?;
+    (arr.inst == Bytecode::IRLIST
+        && (compound_assign_parts(node).is_some()
+            || field_compound_stmt_parts(node).is_some()
+            || field_write_stmt_parts(node).is_some()
+            || value_field_compound_stmt_parts(node).is_some()
+            || value_field_write_stmt_parts(node).is_some()
+            || item_field_compound_stmt_parts(node, policy).is_some()
+            || item_field_patch_stmt_parts(node, policy).is_some()))
+    .then_some(arr.subs.len())
+}
+
 /// Statement-order walk mirroring `Lower`'s traversal exactly (the same
 /// nodes increment the same counter), recording per-slot access events.
 pub(crate) struct WebWalk<'a> {
@@ -119,6 +138,10 @@ pub(crate) struct WebWalk<'a> {
     /// slots read by some while condition: loop-carried values — never
     /// split (the backedge re-reads the last body write invisibly)
     pub(crate) cond_read: Vec<bool>,
+    /// An expression shares one timeline index across its subtrees. Stores
+    /// within it may feed a later read at that same index, or clobber a
+    /// borrowed operand register still in use by an enclosing expression.
+    pub(crate) nested_write: Vec<bool>,
     /// (while idx, post-body idx) spans, filled on body completion
     pub(crate) while_spans: Vec<(usize, usize)>,
     /// if-diamond ranges (hdr, t_hi, e_hi): hdr = the IRIF's own idx,
@@ -144,6 +167,7 @@ impl<'a> WebWalk<'a> {
             region_parent: vec![usize::MAX],
             ev: vec![Vec::new(); slot.len()],
             cond_read: vec![false; slot.len()],
+            nested_write: vec![false; slot.len()],
             while_spans: Vec::new(),
             ifrs: Vec::new(),
             loop_stack: Vec::new(),
@@ -163,16 +187,10 @@ impl<'a> WebWalk<'a> {
     }
 
     pub(crate) fn record_expr(&mut self, node: &FitIR, policy: &chain_policy::ChainPolicy) {
-        if let Some(w) = node.as_wrap_one() {
-            return self.record_expr(&*w.node, policy);
-        }
         // struct wrapper transparency — a field read's slot reads
         // live inside its `read` subtree.
-        if let Some(n) = node.as_typed() {
-            return self.record_expr(&*n.node, policy);
-        }
-        if let Some(f) = node.as_field_read() {
-            return self.record_expr(&*f.read, policy);
+        if let Some(inner) = node.expanded() {
+            return self.record_expr(inner, policy);
         }
         let op = match Bytecode::try_from_u8(node.bytecode()) {
             Ok(o) => o,
@@ -235,21 +253,26 @@ impl<'a> WebWalk<'a> {
                     }
                 }
             }
-            Bytecode::PUT | Bytecode::XOP => {
+            Bytecode::PUT | Bytecode::PUTX | Bytecode::XOP | Bytecode::IRLIST => {
                 // nested inside an expression: always conditional
                 for c in children(node) {
                     self.record_expr(c, policy);
                 }
-                let s = match op {
-                    Bytecode::PUT => node.as_param1_single().map(|p| p.para as usize),
-                    _ => compact_local_update(node).map(|(_, idx, _)| idx as usize),
-                };
+                let s = expression_store(node, policy);
                 if let Some(s) = s
                     && matches!(
                         self.slot.get(s),
                         Some(SlotTy::Int) | Some(SlotTy::Bytes) | Some(SlotTy::Address)
                     )
                 {
+                    self.nested_write[s] = true;
+                    if matches!(op, Bytecode::XOP | Bytecode::IRLIST) && self.xop_reads {
+                        self.ev[s].push(Ev {
+                            idx: self.idx,
+                            kind: EvKind::Read,
+                            region: self.region,
+                        });
+                    }
                     self.ev[s].push(Ev {
                         idx: self.idx,
                         kind: EvKind::WriteC,
@@ -266,28 +289,45 @@ impl<'a> WebWalk<'a> {
     }
 
     pub(crate) fn walk_stmt(&mut self, node: &FitIR, policy: &chain_policy::ChainPolicy) {
-        if let Some(w) = node.as_wrap_one() {
-            return self.walk_stmt(&*w.node, policy);
-        }
-        // struct wrapper transparency — same no-count convention as
-        // WRAP (`stmt_one` unwraps identically, the numbering stays
-        // aligned; the emit-side struct statement arms advance the cursor
-        // over the inner array's own sub positions).
-        if let Some(n) = node.as_typed() {
-            return self.walk_stmt(&*n.node, policy);
-        }
-        if let Some(f) = node.as_field_read() {
-            return self.walk_stmt(&*f.read, policy);
-        }
-        if node.as_empty().is_some() {
-            self.idx += 1;
-            return;
+        // Match stmt_one by counting the expanded statements once.
+        if let Some(inner) = node.expanded() {
+            return self.walk_stmt(inner, policy);
         }
         let op = match Bytecode::try_from_u8(node.bytecode()) {
             Ok(o) => o,
             Err(_) => return,
         };
         self.idx += 1;
+        if let Some(span) = native_assignment_span(node, policy) {
+            let base = self.idx;
+            for input in node.inputs() {
+                self.idx += 1;
+                self.record_expr(input, policy);
+            }
+            // A plain value-field patch looks up the receiver descriptor
+            // after evaluating its source, at the source's position. Its
+            // trailing raw PUT has no operand tree, but is a real slot write.
+            let put = if let Some((receiver, _, _, slot)) = value_field_write_stmt_parts(node) {
+                self.idx = base + 3;
+                self.record_expr(receiver, policy);
+                Some(slot)
+            } else {
+                value_field_compound_stmt_parts(node).map(|(_, _, _, slot, _, _)| slot)
+            };
+            self.idx = base + span;
+            if let Some(slot) = put {
+                self.ev[slot as usize].push(Ev {
+                    idx: self.idx,
+                    kind: if self.if_depth == 0 {
+                        EvKind::WriteU
+                    } else {
+                        EvKind::WriteC
+                    },
+                    region: self.region,
+                });
+            }
+            return;
+        }
         match op {
             // the high-slot local compound fragment — ONE statement
             // position (the lowering consumes the whole IRLIST natively,
@@ -323,17 +363,7 @@ impl<'a> WebWalk<'a> {
                     });
                 }
             }
-            // Use the same statement positions for typed and lifted compound
-            // assignments. The last two (write-back, discard) have no reads.
-            Bytecode::IRLIST if node.as_compound().is_some() => {
-                if let Some((value, receiver, index, _)) = compound_assign_parts(node) {
-                    for n in [value, receiver, index] {
-                        self.walk_stmt(n, policy);
-                    }
-                    self.idx += 2;
-                }
-            }
-            Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
+            Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => {
                 if let Some(arr) = node.as_array() {
                     for sub in &arr.subs {
                         self.walk_stmt(&**sub, policy);
@@ -494,19 +524,13 @@ impl<'a> WebWalk<'a> {
 /// cursor must advance by exactly this per statement, or `home_at` lookups
 /// desync from the plan (a real bug class: const-select arms count their
 /// inner block+PUT+else while the group consumed them as one sub).
-pub(crate) fn stmt_walk_count(node: &FitIR) -> usize {
-    if let Some(w) = node.as_wrap_one() {
-        return stmt_walk_count(&*w.node);
+pub(crate) fn stmt_walk_count(node: &FitIR, policy: &chain_policy::ChainPolicy) -> usize {
+    // Match walk_stmt by counting the expanded statements once.
+    if let Some(inner) = node.expanded() {
+        return stmt_walk_count(inner, policy);
     }
-    // struct wrapper transparency (same no-count convention as WRAP).
-    if let Some(n) = node.as_typed() {
-        return stmt_walk_count(&*n.node);
-    }
-    if let Some(f) = node.as_field_read() {
-        return stmt_walk_count(&*f.read);
-    }
-    if node.as_empty().is_some() {
-        return 1;
+    if let Some(span) = native_assignment_span(node, policy) {
+        return 1 + span;
     }
     let op = match Bytecode::try_from_u8(node.bytecode()) {
         Ok(o) => o,
@@ -516,21 +540,16 @@ pub(crate) fn stmt_walk_count(node: &FitIR) -> usize {
         // the high-slot local compound fragment counts as ONE statement
         // (WebWalk::walk_stmt consumes it without walking the subs)
         Bytecode::IRLIST if local_compound_assign_parts(node).is_some() => 0,
-        Bytecode::IRLIST if node.as_compound().is_some() => compound_assign_parts(node)
-            .map(|(value, receiver, index, _)| {
-                stmt_walk_count(value) + stmt_walk_count(receiver) + stmt_walk_count(index) + 2
-            })
-            .unwrap_or(0),
-        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => node
+        Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR => node
             .as_array()
-            .map(|arr| arr.subs.iter().map(|s| stmt_walk_count(&**s)).sum())
+            .map(|arr| arr.subs.iter().map(|s| stmt_walk_count(&**s, policy)).sum())
             .unwrap_or(0),
         Bytecode::IRIF => match node.as_triple() {
-            Some(n) => stmt_walk_count(&*n.suby) + stmt_walk_count(&*n.subz),
+            Some(n) => stmt_walk_count(&*n.suby, policy) + stmt_walk_count(&*n.subz, policy),
             None => 0,
         },
         Bytecode::IRWHILE => match node.as_double() {
-            Some(n) => stmt_walk_count(&*n.suby),
+            Some(n) => stmt_walk_count(&*n.suby, policy),
             None => 0,
         },
         _ => 0,
@@ -543,16 +562,10 @@ pub(crate) fn mark_cond_reads(
     cond_read: &mut Vec<bool>,
     policy: &chain_policy::ChainPolicy,
 ) {
-    if let Some(w) = node.as_wrap_one() {
-        return mark_cond_reads(&*w.node, cond_read, policy);
-    }
     // struct wrapper transparency (a field read in a loop condition
     // is a loop-carried read).
-    if let Some(n) = node.as_typed() {
-        return mark_cond_reads(&*n.node, cond_read, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return mark_cond_reads(&*f.read, cond_read, policy);
+    if let Some(inner) = node.expanded() {
+        return mark_cond_reads(inner, cond_read, policy);
     }
     if let Some(s) = slot_get_index(node, policy) {
         let s = s as usize;
@@ -864,16 +877,9 @@ pub(crate) fn build_segments(
 
 /* ---- Pass A: constant-select chains → byte-table lookup ---- */
 
-/// Integer literal under the pinned subset (u64 domain), or None.
-/// A u128-width error-value node that is a compile-time constant
-/// fitting u64 (paren groups wrap literals in IRNodeWrapOne — unwrap
-/// first). None = dynamic or too wide (the callers keep the reject).
+/// A constant error code that fits u64, including narrow u128 literals.
 pub(crate) fn u128_err_literal(node: &FitIR, policy: &chain_policy::ChainPolicy) -> Option<u64> {
-    let mut cur = node;
-    while let Some(w) = cur.as_wrap_one() {
-        cur = &*w.node;
-    }
-    crate::lang::ir_literal_value(cur, policy)
+    crate::lang::ir_literal_value(node, policy)
         .ok()
         .flatten()
         .and_then(|v| v.extract_u128().ok())
@@ -892,27 +898,21 @@ pub(crate) fn int_literal(node: &FitIR, policy: &chain_policy::ChainPolicy) -> O
 
 /// A bare int literal node (P0..P3/PU8/PU16) with no cast wrapper — safe
 /// to fold into any width context (the CU* arms keep their range checks).
-pub(crate) fn is_plain_int_literal(node: &FitIR) -> bool {
-    if node.as_wrap_one().is_some() {
-        return false;
-    }
-    matches!(
-        Bytecode::try_from_u8(node.bytecode()),
-        Ok(Bytecode::P0)
-            | Ok(Bytecode::P1)
-            | Ok(Bytecode::P2)
-            | Ok(Bytecode::P3)
-            | Ok(Bytecode::PU8)
-            | Ok(Bytecode::PU16)
-    )
+pub(crate) fn plain_int_literal(node: &FitIR) -> Option<u64> {
+    Some(match node {
+        FitIR::P0(_) => 0,
+        FitIR::P1(_) => 1,
+        FitIR::P2(_) => 2,
+        FitIR::P3(_) => 3,
+        FitIR::PU8(p) => u64::from(p.para),
+        FitIR::PU16(p) => u64::from(u16::from_be_bytes(p.para)),
+        _ => return None,
+    })
 }
 
 /// True when lowering this statement emits zero bytes (it may still have
 /// vstack effects — the caller keeps lowering it normally).
 pub(crate) fn is_zero_byte_stmt(node: &FitIR) -> bool {
-    if node.as_empty().is_some() {
-        return true;
-    }
     let op = match Bytecode::try_from_u8(node.bytecode()) {
         Ok(o) => o,
         Err(_) => return false,
@@ -922,7 +922,7 @@ pub(crate) fn is_zero_byte_stmt(node: &FitIR) -> bool {
     }
     if matches!(
         op,
-        Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+        Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
     ) && let Some(arr) = node.as_array()
     {
         return arr.subs.iter().all(|n| is_zero_byte_stmt(&**n));
@@ -935,10 +935,6 @@ pub(crate) fn is_zero_byte_stmt(node: &FitIR) -> bool {
 pub(crate) fn ends_in_unconditional_jump(node: &FitIR) -> bool {
     let mut n = node;
     loop {
-        if let Some(w) = n.as_wrap_one() {
-            n = &*w.node;
-            continue;
-        }
         let op = match Bytecode::try_from_u8(n.bytecode()) {
             Ok(o) => o,
             Err(_) => return false,
@@ -956,7 +952,7 @@ pub(crate) fn ends_in_unconditional_jump(node: &FitIR) -> bool {
         }
         if matches!(
             op,
-            Bytecode::IRLIST | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
+            Bytecode::IRLIST | Bytecode::IRLISTR | Bytecode::IRBLOCK | Bytecode::IRBLOCKR
         ) && let Some(arr) = n.as_array()
             && let Some(last) = arr.subs.last()
         {
@@ -1424,7 +1420,7 @@ pub(crate) fn web_plan(
     for n in &ir.subs {
         w.walk_stmt(&**n, policy);
     }
-    let mirror: usize = ir.subs.iter().map(|n| stmt_walk_count(&**n)).sum();
+    let mirror: usize = ir.subs.iter().map(|n| stmt_walk_count(&**n, policy)).sum();
     debug_assert_eq!(mirror, w.idx, "stmt_walk_count mirror desync");
     let (reads, writes) = slot_use_counts(&ir.subs);
     let mut counts = vec![0usize; fp.slot.len()];
@@ -1435,7 +1431,7 @@ pub(crate) fn web_plan(
     // register homes of the local bank cannot hold it, so the slot stays in
     // the frame (reads/writes go through the 16-byte cell).
     let skip: Vec<bool> = (0..fp.slot.len())
-        .map(|i| fp.slot_w.get(i).copied().flatten() == Some(128))
+        .map(|i| w.nested_write[i] || fp.slot_w.get(i).copied().flatten() == Some(128))
         .collect();
     allocate_bank(w, &counts, regs_available.to_vec(), &skip)
 }
@@ -1451,15 +1447,9 @@ pub(crate) fn count_literal_sites(
     policy: &chain_policy::ChainPolicy,
 ) -> usize {
     fn walkc(n: &FitIR, count: &mut usize, policy: &chain_policy::ChainPolicy) {
-        if let Some(w) = n.as_wrap_one() {
-            return walkc(&*w.node, count, policy);
-        }
         // struct wrapper transparency (exact site counts).
-        if let Some(t) = n.as_typed() {
-            return walkc(&*t.node, count, policy);
-        }
-        if let Some(f) = n.as_field_read() {
-            return walkc(&*f.read, count, policy);
+        if let Some(inner) = n.expanded() {
+            return walkc(inner, count, policy);
         }
         let op = match Bytecode::try_from_u8(n.bytecode()) {
             Ok(o) => o,
@@ -1546,15 +1536,9 @@ pub(crate) fn count_literal_sites(
 /// where XOP counts once each way (it reads and writes the slot).
 pub(crate) fn slot_use_counts(nodes: &[Box<FitIR>]) -> (Vec<usize>, Vec<usize>) {
     fn walkc(n: &FitIR, reads: &mut Vec<usize>, writes: &mut Vec<usize>) {
-        if let Some(w) = n.as_wrap_one() {
-            return walkc(&*w.node, reads, writes);
-        }
         // struct wrapper transparency (exact access counts).
-        if let Some(t) = n.as_typed() {
-            return walkc(&*t.node, reads, writes);
-        }
-        if let Some(f) = n.as_field_read() {
-            return walkc(&*f.read, reads, writes);
+        if let Some(inner) = n.expanded() {
+            return walkc(inner, reads, writes);
         }
         let op = match Bytecode::try_from_u8(n.bytecode()) {
             Ok(o) => o,
@@ -1688,16 +1672,10 @@ pub(crate) fn local_x_slot_index(
 /// The single effective statement of an arm body (looking through wrappers
 /// and single-statement blocks), or None when the body is empty/compound.
 pub(crate) fn effective_single(node: &FitIR) -> Option<&FitIR> {
-    if let Some(w) = node.as_wrap_one() {
-        return effective_single(&*w.node);
-    }
     // struct wrapper transparency (a sideband around an arm's single
     // statement is not a second statement).
-    if let Some(n) = node.as_typed() {
-        return effective_single(&*n.node);
-    }
-    if let Some(f) = node.as_field_read() {
-        return effective_single(&*f.read);
+    if let Some(inner) = node.expanded() {
+        return effective_single(inner);
     }
     if let Some(arr) = node.as_array() {
         let mut eff = arr.subs.iter().filter(|s| !is_zero_byte_stmt(&***s));
@@ -1796,17 +1774,11 @@ pub(crate) fn is_pure_cond(
     tracked: &[bool],
     policy: &chain_policy::ChainPolicy,
 ) -> bool {
-    if let Some(w) = node.as_wrap_one() {
-        return is_pure_cond(&*w.node, tracked, policy);
-    }
     // struct wrapper transparency — a field read faults on its
     // bounds (an ITEMGET subtree), so it views as that subtree and keeps
     // the conservative `_ => false` default.
-    if let Some(n) = node.as_typed() {
-        return is_pure_cond(&*n.node, tracked, policy);
-    }
-    if let Some(f) = node.as_field_read() {
-        return is_pure_cond(&*f.read, tracked, policy);
+    if let Some(inner) = node.expanded() {
+        return is_pure_cond(inner, tracked, policy);
     }
     let op = match Bytecode::try_from_u8(node.bytecode()) {
         Ok(o) => o,

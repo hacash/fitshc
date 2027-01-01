@@ -695,7 +695,11 @@ fn take_rv64im_raw_bytes(
                     },
                     policy,
                 )?;
-                for (name, count) in references {
+                let references = state.burn_references(references);
+                state
+                    .const_compile_time_faces
+                    .extend(references.erased_refs);
+                for (name, count) in references.ref_counts {
                     *state.unclaimed.entry(name).or_default() += count;
                 }
                 image
@@ -918,6 +922,7 @@ pub fn parse_function(
             body_tokens: body.0,
             body_spans: body.1,
             body_file,
+            parameters: args,
             compile_args,
             is_ircode,
             is_raw_bytecode,
@@ -970,6 +975,7 @@ struct ParsedFunction {
     body_tokens: Vec<Token>,
     body_spans: Vec<TokenSpan>,
     body_file: Option<String>,
+    parameters: FuncSigArgs,
     compile_args: Vec<(String, ValueTy)>,
     is_ircode: bool,
     is_raw_bytecode: bool,
@@ -1124,6 +1130,7 @@ fn compile_function_body(
         body_tokens,
         body_spans,
         body_file,
+        parameters,
         compile_args,
         is_ircode,
         is_raw_bytecode,
@@ -1174,10 +1181,22 @@ fn compile_function_body(
             }
             e
         })?;
+        if is_ircode
+            && !state.in_lockscript
+            && let Some(indent) = &state.only_fn_body_indent
+        {
+            state.only_fn_source_body = Some(format_source_body(
+                state,
+                &parameters,
+                &body.parsed,
+                indent,
+                policy,
+            )?);
+        }
         state.warnings.extend(body.parsed.warnings);
         // IR records carry counts but no byte ranges. Lockscript leaves
         // belong to their own unit and use the source-order leaf index.
-        let rec = body.parsed.references;
+        let rec = state.burn_references(body.parsed.references);
         if state.in_lockscript {
             state.lockscript_burn_records.push((
                 state.lockscript_name.clone(),
@@ -1679,4 +1698,51 @@ pub fn parse_func_body_tokens_spans(state: &mut ParseState) -> Ret<(Vec<Token>, 
         state.advance();
     }
     Err(state.err_here("bracket mismatch: function body not closed (missing '}')".to_string()))
+}
+
+/// The declaration and the checked FitIR coexist here, including when the
+/// body was supplied in a separate .fi file. Only the text leaves this pass.
+fn format_source_body(
+    state: &ParseState,
+    parameters: &FuncSigArgs,
+    body: &crate::lang::syntax::ParserEmit,
+    indent: &str,
+    policy: &chain_policy::ChainPolicy,
+) -> Ret<String> {
+    use crate::lang::{BodyDeclarations, format_ir_body_in};
+    use crate::rt::FnParamShape;
+
+    // Typed and untyped signatures both supply a prelude. An explicit
+    // `param { ... }` in a zero-argument function belongs to the body.
+    let map = &body.source_map;
+    let names: Vec<_> = parameters.iter().map(|(name, _)| name.as_str()).collect();
+    let manual = names.is_empty() && map.param_names().is_some();
+    let external_names: Vec<_> = state
+        .consts
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(state.libs.iter().map(|(name, _)| name.as_str()))
+        .chain(state.unit_fns.iter().map(|func| func.name.as_str()))
+        .collect();
+    let call_arity = |call| {
+        let entry = state
+            .call_table
+            .resolve_call(call, |idx| Some(map.lib(idx)?.name.as_str()))?;
+        Some(match entry.shape {
+            FnParamShape::Zero => 0,
+            FnParamShape::Typed(n) | FnParamShape::Untyped(n) => n,
+        })
+    };
+    format_ir_body_in(
+        &body.irnode,
+        Some(map),
+        indent,
+        policy,
+        state.hosts,
+        BodyDeclarations {
+            parameters: (!manual).then_some(names.as_slice()),
+            external_names: &external_names,
+            call_arity: Some(&call_arity),
+        },
+    )
 }

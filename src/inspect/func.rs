@@ -1,4 +1,4 @@
-//! `fitshc fn`: single-function inspection through `compile_only_fn_at`
+//! `fitshc fn`: single-function inspection through `inspect_only_fn_at`
 //! (the shared model and the CLI surface; the stage seam is documented in
 //! the parent module).
 
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::fitshcfg;
 
-use super::{FnFail, FnInspect};
+use super::{FnFail, FnInspect, TextViews};
 
 /// Compile exactly `target` of `source` in only_fn mode. `bodies` are the
 /// externally supplied `.fi` texts (the caller decides which are mandatory),
@@ -24,6 +24,7 @@ pub(super) fn inspect_fn(
     target: &str,
     bodies: &[ExternalBody],
     headers: &[ExternalHeader],
+    views: TextViews,
     policy: &chain_policy::ChainPolicy,
 ) -> Result<FnInspect, FnFail> {
     let decls = collect_func_decls(source, policy).map_err(|e| FnFail::Error(e.to_string()))?;
@@ -38,12 +39,19 @@ pub(super) fn inspect_fn(
     if decl.is_rv64im {
         return Err(FnFail::Rv64im);
     }
-    let (out, _warnings, lines) =
-        crate::vm::fitshc::compile_only_fn_at(file, source, target, &[], bodies, headers, policy)
-            .map_err(|e| FnFail::Error(e.to_string()))?;
+    let indent = if views.tab { "\t" } else { "  " };
+    let out = crate::vm::fitshc::inspect_only_fn_at(
+        file,
+        source,
+        target,
+        bodies,
+        headers,
+        views.source_body.then_some(indent),
+        policy,
+    )
+    .map_err(|e| FnFail::Error(e.to_string()))?;
     let selector = crate::vm::calc_func_sign(target);
-    let (contract, smaps, _) = out;
-    let sto = contract.into_sto();
+    let sto = out.contract.into_sto();
     let Some(func) = sto.userfuncs.iter().find(|f| f.sign.0 == selector) else {
         return Err(FnFail::Error(format!(
             "function '{target}' did not reach the contract (skipped by the parser?)"
@@ -71,10 +79,21 @@ pub(super) fn inspect_fn(
     };
     let stats = crate::vm::fitshc::runtime_bytecode_stats(&runtime)
         .map_err(|e| FnFail::Error(format!("decode: {e}")))?;
-    let smap = smaps
-        .iter()
-        .find(|(n, _)| n == target)
-        .map(|(_, m)| m.clone());
+    let lang = if views.lang
+        && let Some(ir) = &ircodes
+    {
+        Some(
+            crate::vm::lang::format_ircode_to_lang_indent(
+                ir,
+                out.source_map.as_ref(),
+                indent,
+                policy,
+            )
+            .map_err(|e| FnFail::Error(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     Ok(FnInspect {
         params: decl.param_count(),
         ir_bytes: ircodes.as_ref().map(|c| c.len()),
@@ -84,10 +103,11 @@ pub(super) fn inspect_fn(
         decl,
         selector,
         encoding,
-        lines,
+        lines: out.lines,
         ircodes,
         runtime,
-        smap,
+        lang,
+        source_body: out.source_body,
     })
 }
 
@@ -290,6 +310,7 @@ pub fn cmd_fn(args: &[String], policy: &chain_policy::ChainPolicy) -> Result<(),
     let mut want_raw = false;
     let mut want_ir = false;
     let mut want_lang = false;
+    let mut want_source_body = false;
     let mut want_map = false;
     let mut want_stats = false;
     let mut json = false;
@@ -304,6 +325,7 @@ pub fn cmd_fn(args: &[String], policy: &chain_policy::ChainPolicy) -> Result<(),
             "--raw" => want_raw = true,
             "--ir" => want_ir = true,
             "--lang" => want_lang = true,
+            "--source-body" => want_source_body = true,
             "--map" => want_map = true,
             "--stats" => want_stats = true,
             "--json" => json = true,
@@ -391,9 +413,16 @@ pub fn cmd_fn(args: &[String], policy: &chain_policy::ChainPolicy) -> Result<(),
         if name_shift.is_some() {
             return Err("`fn --all` takes no <name> (it reports every function)".into());
         }
-        if want_asm || want_raw || want_ir || want_lang || want_map || want_stats {
+        if want_asm
+            || want_raw
+            || want_ir
+            || want_lang
+            || want_source_body
+            || want_map
+            || want_stats
+        {
             return Err(
-                "`fn --all` reports the size table; drop --asm/--raw/--ir/--lang/--map/--stats"
+                "`fn --all` reports the size table; drop --asm/--raw/--ir/--lang/--map/--stats/--source-body"
                     .into(),
             );
         }
@@ -418,7 +447,22 @@ pub fn cmd_fn(args: &[String], policy: &chain_policy::ChainPolicy) -> Result<(),
     } else {
         file.clone()
     };
-    let insp = match inspect_fn(&target_file, &source, &name, &bodies, &headers, policy) {
+    let any_select =
+        want_asm || want_raw || want_ir || want_lang || want_source_body || want_map || want_stats;
+    let views = TextViews {
+        lang: !any_select || want_lang,
+        source_body: want_source_body,
+        tab,
+    };
+    let insp = match inspect_fn(
+        &target_file,
+        &source,
+        &name,
+        &bodies,
+        &headers,
+        views,
+        policy,
+    ) {
         Ok(v) => v,
         Err(FnFail::NotFound(others)) => {
             return Err(format!(
@@ -461,19 +505,17 @@ pub fn cmd_fn(args: &[String], policy: &chain_policy::ChainPolicy) -> Result<(),
         }
     });
 
-    let any_select = want_asm || want_raw || want_ir || want_lang || want_map || want_stats;
     let show_stats = !any_select || want_stats;
     let show_ir = want_ir;
     let show_asm = !any_select || want_asm;
     let show_raw = want_raw;
-    let show_lang = !any_select || want_lang;
     let show_map = want_map;
 
     if json {
         println!(
             "{}",
             render_fn_json(
-                &insp, &file, &lines, show_stats, show_ir, show_asm, show_lang, show_map, policy
+                &insp, &file, &lines, show_stats, show_ir, show_asm, views, show_map
             )?
         );
         return Ok(());
@@ -494,8 +536,11 @@ pub fn cmd_fn(args: &[String], policy: &chain_policy::ChainPolicy) -> Result<(),
         println!("{text}");
         println!();
     }
-    if show_lang {
-        print_lang_section(&insp, tab, policy)?;
+    if views.lang {
+        print_lang_section("decompiled", insp.lang.as_deref());
+    }
+    if views.source_body {
+        print_lang_section("source body", insp.source_body.as_deref());
     }
     if show_map {
         println!("pc map:");
@@ -547,32 +592,16 @@ fn print_asm_section(insp: &FnInspect) -> Result<(), String> {
     Ok(())
 }
 
-fn print_lang_section(
-    insp: &FnInspect,
-    tab: bool,
-    policy: &chain_policy::ChainPolicy,
-) -> Result<(), String> {
-    println!("decompiled:");
-    let render = |ir: &[u8]| -> Result<String, String> {
-        if tab {
-            crate::vm::lang::format_ircode_to_lang_indent(ir, insp.smap.as_ref(), "\t", policy)
-        } else {
-            crate::vm::lang::format_ircode_to_lang(ir, insp.smap.as_ref(), policy)
-        }
-        .map_err(|e| e.to_string())
-    };
-    match &insp.ircodes {
-        Some(ir) => {
-            let text = render(ir)?;
-            println!("{text}");
-        }
+fn print_lang_section(title: &str, text: Option<&str>) {
+    println!("{title}:");
+    match text {
+        Some(text) => println!("{text}"),
         None => println!(
             "  (bytecode-encoded function: only disassembly is available; the \
              encoding type above marks it)"
         ),
     }
     println!();
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,9 +612,8 @@ fn render_fn_json(
     show_stats: bool,
     show_ir: bool,
     show_asm: bool,
-    show_lang: bool,
+    views: TextViews,
     show_map: bool,
-    policy: &chain_policy::ChainPolicy,
 ) -> Result<String, String> {
     let mut obj = serde_json::Map::new();
     obj.insert("name".into(), json!(insp.decl.name));
@@ -635,17 +663,11 @@ fn render_fn_json(
             ),
         );
     }
-    if show_lang {
-        obj.insert(
-            "lang".into(),
-            match &insp.ircodes {
-                Some(ir) => json!(
-                    crate::vm::lang::format_ircode_to_lang(ir, insp.smap.as_ref(), policy)
-                        .map_err(|e| e.to_string())?
-                ),
-                None => Value::Null,
-            },
-        );
+    if views.lang {
+        obj.insert("lang".into(), json!(insp.lang));
+    }
+    if views.source_body {
+        obj.insert("source_body".into(), json!(insp.source_body));
     }
     if show_map {
         obj.insert("pc_map".into(), json!(pc_map(&insp.runtime)?));
@@ -709,7 +731,15 @@ fn fn_all(
             rows.push((v, text));
             continue;
         }
-        match inspect_fn(file, source, &decl.name, &bodies, headers, policy) {
+        match inspect_fn(
+            file,
+            source,
+            &decl.name,
+            &bodies,
+            headers,
+            TextViews::default(),
+            policy,
+        ) {
             Ok(insp) => {
                 let shifted = shift(insp.lines.unwrap_or(decl_lines));
                 let v = json!({

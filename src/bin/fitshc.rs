@@ -82,7 +82,7 @@ use cli_common::*;
 #[cfg(not(feature = "offline-cli"))]
 fn usage() {
     println!(
-        "fitshc build [file.fitsh] [--unit Name | --all] [flags]\nStatic commands: build, check, verify, pack, image, fn, show, fmt, gas-report.\nRun fitshc build --help for build options."
+        "fitshc build [file.fitsh] [--unit Name | --all] [flags]\nStatic commands: build, check, verify, pack, image, fn, show, fmt, gas-report.\nUse fn --source-body or show --as source-body for canonical FitSH under the original IRCode signature.\nRun fitshc build --help for build options."
     );
     #[cfg(feature = "deploy")]
     println!("Unsigned transactions: deploy, update.");
@@ -129,7 +129,9 @@ fn usage() {
          \n\
          INSPECTION (fn/show/fmt):\n\
          \x20   fn compiles only the named function — errors elsewhere don't block it.\n\
-         \x20   Views: sources → tokens/ir/asm/lang; bytecode/IR blobs → hex/raw/asm/map;\n\
+         \x20   fn --source-body or show --as source-body prints canonical FitSH for an\n\
+         \x20   IRCode function under its original signature and unit declarations.\n\
+         \x20   Views: sources → tokens/ir/asm/lang/source-body; bytecode/IR blobs → hex/raw/asm/map;\n\
          \x20   .hcf1/.elf → header/sections/memory/image/hex; .code → sizes/abi/sourcemap/hex/asm\n\
          \n\
          KERNEL RESOLUTION (function rv64im <name> without '= 0x..'):\n\
@@ -161,8 +163,8 @@ fn usage() {
          \x20   --assert-as-require-line / --no-assert-as-require-line\n\
          \x20   --require-as-assert / --no-require-as-assert\n\
          \x20   --calc name=path   explicit kernel override (repeatable; build only)\n\
-         \x20   --body name=path   explicit function body-file override (repeatable; build only)\n\
-         \x20   --header-check      enable the cross-contract call checks (build/verify)\n\
+         \x20   --body name=path   explicit function body-file override (repeatable; build/fn)\n\
+         \x20   --header-check      enable the cross-contract call checks (build/verify/fn)\n\
          \x20   --prefer-artifacts prefer prebuilt .hcf1/.elf over the sources and the body (build/verify)\n\
          \x20   --use-cache        deprecated alias of --prefer-artifacts\n\
          \x20   --no-cache         disable the shared kernel build cache (build/image/run/burn)\n\

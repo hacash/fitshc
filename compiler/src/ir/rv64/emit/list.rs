@@ -1,5 +1,13 @@
 use super::super::*;
 
+/// Source of the descriptor after the offset and source have run.
+#[derive(Clone, Copy)]
+pub(crate) enum BufsetReceiver {
+    Slot,
+    Stack,
+    Frame(i32),
+}
+
 impl<'a> Lower<'a> {
     /* ---- compo-list shape lowering ---------------------- *
      * plan() is the single admit/reject source: every helper below only   *
@@ -312,7 +320,7 @@ impl<'a> Lower<'a> {
         s: usize,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
-        let cell = self.slot_offset(s as u8);
+        let cell = self.capture_receiver(s, index);
         let lit = crate::lang::ir_literal_value(index, policy)
             .ok()
             .flatten()
@@ -345,7 +353,7 @@ impl<'a> Lower<'a> {
         let kr = loc_reg(self.vstack[kd]);
         match self.lists.kind.get(s) {
             Some(ListKind::Arena { .. }) => {
-                self.emit_list_bounds_guards_arena(kr, s, self.idx_below_2pow32(index, policy))?
+                self.emit_list_bounds_guards_arena(kr, cell, self.idx_below_2pow32(index, policy))?
             }
             _ => {
                 return fail!(
@@ -471,6 +479,7 @@ impl<'a> Lower<'a> {
         // instruction's own checks. T17: a list VALUE is item_set's
         // check_scalar 76 face (it runs before any index check).
         self.web_idx = idx_home;
+        let cell = self.capture_receiver(s, index);
         self.eval_int(index, policy)?;
         if matches!(node_res_ty(value, self.slot, policy)?, Ty::List) {
             for _ in 0..Self::entries_of_width(self.int_width(index, policy)) {
@@ -504,7 +513,6 @@ impl<'a> Lower<'a> {
                 self.asm.bgeu(kr, sc1, l72);
             }
             let l85 = self.nil_thunk(85);
-            let cell = self.slot_offset(s as u8);
             self.asm.ld(sc1, S0, cell); // obj
             self.asm.ld(sc1, sc1, 0); // len
             self.asm.bgeu(kr, sc1, l85);
@@ -841,9 +849,37 @@ impl<'a> Lower<'a> {
         s: usize,
         ost: &FitIR,
         src: &FitIR,
+        base: Option<usize>,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         let stracked = self.tracked.get(s).copied().unwrap_or(false);
+        // HVM copies the bytes receiver before evaluating either operand.
+        // Keep the descriptor and Nil tag across a possible reassignment.
+        let receiver = if let Some(&off) = self.receiver_cells.get(&node_addr(ost)) {
+            BufsetReceiver::Frame(off)
+        } else if expression_writes(ost, s, policy) || expression_writes(src, s, policy) {
+            BufsetReceiver::Stack
+        } else {
+            BufsetReceiver::Slot
+        };
+        if !matches!(receiver, BufsetReceiver::Slot) {
+            if let Some(base) = base {
+                self.web_idx = base + 1;
+            }
+            let (p, len) = self.push_bufset_receiver(s);
+            if let BufsetReceiver::Frame(off) = receiver {
+                self.asm.sd(p, S0, off);
+                self.asm.sd(len, S0, off + 8);
+                self.pop_vreg();
+                self.pop_vreg();
+                if stracked {
+                    self.asm.lbu(self.asm.sc1, S0, self.flag_off[s]);
+                    self.asm.sb(self.asm.sc1, S0, off + 16);
+                }
+            } else if stracked {
+                self.nil_wtag_from_flag(s as u8, self.vstack.len() - 2);
+            }
+        }
         // stack order: receiver (static), ost, src — subexpr faults in that
         // order; the instruction's own checks run after both evaluations.
         //
@@ -851,9 +887,15 @@ impl<'a> Lower<'a> {
         // depth→register handout is collision-free while values stay
         // pushed); all pops happen together at the end, and no push_vreg
         // may run between the pops and the last use of a popped register.
+        if let Some(base) = base {
+            self.web_idx = base + 2;
+        }
         self.eval_int(ost, policy)?;
         let od = self.vstack.len() - 1;
         let src_is_bytes = node_res_ty(src, self.slot, policy)? == Ty::Bytes;
+        if let Some(base) = base {
+            self.web_idx = base + 3;
+        }
         self.eval(src, policy)?;
         let _src_len_d = self.vstack.len() - 1; // the len half / the scalar
         // src extract_bytes → BytesHandle 91 on a Nil (tag under the len
@@ -910,29 +952,10 @@ impl<'a> Lower<'a> {
             self.emit_cbytes(w)?;
         }
         let src_w2 = src_w;
-        self.emit_bufset_patch(s, src_is_bytes, src_w2, stracked)
+        self.emit_bufset_patch(s, src_is_bytes, src_w2, stracked, receiver)
     }
 
-    /// the patch body of [`Self::emit_bufset`] — the vstack
-    /// carries `[.., ost, sp, sl]` (the offset evaluated, the source
-    /// already materialized as its bytes pair). Reads the receiver from
-    /// slot `s`, performs the boundary faces, the fresh-copy patch and
-    /// pushes the result pair. The value-form field-write chains call
-    /// this directly (their own operand evaluation order — RHS-first for
-    /// the compound — differs from buf_set's).
-    pub(crate) fn emit_bufset_patch(
-        &mut self,
-        s: usize,
-        src_is_bytes: bool,
-        src_w: Option<u32>,
-        stracked: bool,
-    ) -> Ret<()> {
-        let od = self.vstack.len() - 3;
-        let kr = loc_reg(self.vstack[od]);
-        let sc1 = self.asm.sc1;
-        // after emit_cbytes both source shapes are the bytes pair
-        // [.., sp, sl] (the scalar slot became the ptr, len pushed above)
-        let sl_d = self.vstack.len() - 1;
+    fn push_bufset_receiver(&mut self, s: usize) -> (u8, u8) {
         // receiver descriptor: fresh vregs — a banked slot has NO frame
         // cell, so the frame offset is only read in the un-banked branch
         let rp = self.push_vreg();
@@ -948,8 +971,50 @@ impl<'a> Lower<'a> {
                 self.asm.ld(rl, S0, off + 8);
             }
         }
+        (rp, rl)
+    }
+
+    /// the patch body of [`Self::emit_bufset`] — the vstack
+    /// carries `[.., ost, sp, sl]` (the offset evaluated, the source
+    /// already materialized as its bytes pair). Reads the receiver from
+    /// slot `s`, performs the boundary faces, the fresh-copy patch and
+    /// pushes the result pair. The value-form field-write chains call
+    /// this directly (their own operand evaluation order — RHS-first for
+    /// the compound — differs from buf_set's).
+    pub(crate) fn emit_bufset_patch(
+        &mut self,
+        s: usize,
+        src_is_bytes: bool,
+        src_w: Option<u32>,
+        stracked: bool,
+        receiver: BufsetReceiver,
+    ) -> Ret<()> {
+        let od = self.vstack.len() - 3;
+        let kr = loc_reg(self.vstack[od]);
+        let sc1 = self.asm.sc1;
+        // after emit_cbytes both source shapes are the bytes pair
+        // [.., sp, sl] (the scalar slot became the ptr, len pushed above)
+        let sl_d = self.vstack.len() - 1;
+        let (rp, rl) = match receiver {
+            BufsetReceiver::Stack => (loc_reg(self.vstack[od - 2]), loc_reg(self.vstack[od - 1])),
+            BufsetReceiver::Slot => self.push_bufset_receiver(s),
+            BufsetReceiver::Frame(off) => {
+                let (p, len) = (self.push_vreg(), self.push_vreg());
+                self.asm.ld(p, S0, off);
+                self.asm.ld(len, S0, off + 8);
+                (p, len)
+            }
+        };
         if stracked {
-            self.nil_guard_flag(s as u8, 91); // receiver extract → 91
+            match receiver {
+                BufsetReceiver::Stack => self.nil_guard_tag(od - 2, 91),
+                BufsetReceiver::Slot => self.nil_guard_flag(s as u8, 91),
+                BufsetReceiver::Frame(off) => {
+                    let trap = self.nil_thunk(91);
+                    self.asm.lbu(sc1, S0, off + 16);
+                    self.asm.beq(sc1, ZERO, trap);
+                }
+            }
         }
         // boundary: ost + src.len must not wrap and must be ≤ receiver len
         // (== length is legal); only 42 / no-fault fall through
@@ -975,18 +1040,13 @@ impl<'a> Lower<'a> {
         let t2 = self.push_vreg();
         self.asm.add(t2, S1, rl);
         self.emit_arena_check(rl); // the slot's own copy must fit
-        // pop everything at once (depths top-down): the receiver pair, the
-        // source pair, ost, then the two targets — their registers stay
-        // valid through the two memcpys because NOTHING is pushed until
-        // the result pair
-        let _ = self.pop_vreg(); // t2
-        let _ = self.pop_vreg(); // t1
-        let rl_r = self.pop_reg(); // receiver len
-        let rp_r = self.pop_reg(); // receiver ptr
-        let src_l = self.pop_reg(); // source len
-        let src_p = self.pop_reg(); // source ptr
-        let _kr_r = loc_reg(self.vstack[self.vstack.len() - 1]); // ost
-        self.pop_vreg(); // ost
+        // The descriptor may precede or follow [offset, source].
+        // Capture the registers before releasing the two targets and the
+        // five operands. No push may overwrite them before both copies.
+        let src_p = loc_reg(self.vstack[sl_d - 1]);
+        for _ in 0..7 {
+            self.pop_vreg();
+        }
         // 1. copy the slot's own bytes into a fresh arena region — the
         // patch lands in THIS copy and the copy IS the result. The slot
         // itself stays untouched: on the interpreter the receiver is a
@@ -994,7 +1054,7 @@ impl<'a> Lower<'a> {
         // slots keep their pre-mutation copy" — the local variable reads
         // back UNPATCHED, probed: `buf_set(b,0,v); byte(b,0)` = the old
         // byte). Never patch a shared/owned buffer in place.
-        self.emit_memcpy(rp_r, rl_r); // S1 advances to d + len (= t2)
+        self.emit_memcpy(rp, rl); // S1 advances to d + len (= t2)
         // 2. patch the copy: redirect the bump to d + ost, memcpy the
         // source bytes, restore. B11: a scalar source's byte length is the
         // compile-time nb (1/2/4/8/16) — the straight-line constant-length
@@ -1008,9 +1068,9 @@ impl<'a> Lower<'a> {
         self.asm.mv(S1, t2);
         // 3. the result pair: new ptr = d (= t2 − rl), unchanged len
         let rp2 = self.push_vreg();
-        self.asm.r(0x20, rl_r, t2, 0, rp2, 0b0110011); // sub rp2, t2, rl
+        self.asm.r(0x20, rl, t2, 0, rp2, 0b0110011); // sub rp2, t2, rl
         let rl2 = self.push_vreg();
-        self.asm.mv(rl2, rl_r);
+        self.asm.mv(rl2, rl);
         // the fresh copy IS the arena top (S1 == t2 == rp2 + rl2 — the
         // memcpys above killed any prior fact; the patch's S1 excursion
         // returned to t2)
@@ -1424,6 +1484,7 @@ impl<'a> Lower<'a> {
                  assignments)"
             );
         }
+        let cell = self.capture_receiver(s, index);
         self.eval_int(index, policy)?;
         let kd = self.vstack.len() - 1;
         if matches!(node_res_ty(value, self.slot, policy)?, Ty::List) {
@@ -1448,7 +1509,6 @@ impl<'a> Lower<'a> {
             self.asm.li(sc1, 1u64 << 32);
             self.asm.bgeu(kr, sc1, l72); // extract_u32: ≥ 2³² → 72
         }
-        let cell = self.slot_offset(s as u8);
         self.asm.ld(sc1, S0, cell); // obj
         self.asm.ld(sc2, sc1, 0); // len
         let l81 = self.nil_thunk(81);
@@ -1508,6 +1568,7 @@ impl<'a> Lower<'a> {
                  (a u128 remove index is not representable — use a u64 index)"
             );
         }
+        let cell = self.capture_receiver(s, index);
         self.eval_int(index, policy)?;
         let kd = self.vstack.len() - 1;
         if self.nil_val(index) {
@@ -1521,7 +1582,6 @@ impl<'a> Lower<'a> {
             self.asm.li(sc1, 1u64 << 32);
             self.asm.bgeu(kr, sc1, l72); // extract_u32: ≥ 2³² → 72
         }
-        let cell = self.slot_offset(s as u8);
         self.asm.ld(sc1, S0, cell); // obj
         self.asm.ld(sc2, sc1, 0); // len
         let l85 = self.nil_thunk(85);
@@ -1649,6 +1709,7 @@ impl<'a> Lower<'a> {
                  block cannot represent — compute the value from definite assignments)"
             );
         }
+        let cell = self.capture_receiver(s, value);
         self.eval_int(value, policy)?;
         // A u128 element value is a (lo, hi) pair — two vstack
         // entries (the width replay guarantees the value width equals the
@@ -1656,7 +1717,6 @@ impl<'a> Lower<'a> {
         let vent = Self::entries_of_width(self.int_width(value, policy));
         debug_assert_eq!(vent, if self.list_step(s) == 16 { 2 } else { 1 });
         let vd = self.vstack.len() - 1;
-        let cell = self.slot_offset(s as u8);
         if arena_kind {
             let sc1 = self.asm.sc1;
             let sc2 = self.asm.sc2;
@@ -1849,7 +1909,14 @@ impl<'a> Lower<'a> {
             }
             ListBindSrc::Mutation(s) => {
                 self.emit_list_bind_mutation(src, policy)?;
-                self.ctr_load_obj(s, sc1);
+                let src = shape_view(src);
+                let saved = src
+                    .as_double()
+                    .map(|n| &*n.suby)
+                    .or_else(|| src.as_triple().map(|n| &*n.suby))
+                    .and_then(|key| self.receiver_cells.get(&node_addr(key)));
+                let cell = saved.copied().unwrap_or_else(|| self.slot_offset(s as u8));
+                self.asm.ld(sc1, S0, cell);
                 self.asm.sd(sc1, S0, off);
             }
             ListBindSrc::Choose(a, b) => {

@@ -14,7 +14,6 @@
 //!   compiler already has.
 //! - the burn side is the core itself (`crate::vm::fitshc::burn::burn_contract`).
 
-use crate::vm::FitOps;
 use std::path::Path;
 
 use crate::vm::contract::ContractSto;
@@ -126,7 +125,8 @@ pub fn compile_burn_unit(
         .consts
         .iter()
         .map(|(n, node)| {
-            node.serialize()
+            crate::vm::ir::lower(node)
+                .and_then(|vm| vm.serialize())
                 .map(|b| (n.clone(), b))
                 .map_err(|e| format!("serialize const '{n}': {e}"))
         })

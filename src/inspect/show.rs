@@ -14,7 +14,7 @@ use crate::fitshcfg;
 use super::func::{
     cwd_main_or_err, inspect_fn, load_bodies_for_fn, load_fi_entry, load_headers_lenient, pc_map,
 };
-use super::{FnFail, FnInspect};
+use super::{FnFail, FnInspect, TextViews};
 
 // =====================================================================
 // fitshc show
@@ -54,8 +54,13 @@ fn detect_kind(path: &Path) -> Result<FileKind, String> {
     if bytes.starts_with(b"HCF1") {
         return Ok(FileKind::Container);
     }
-    if !bytes.is_empty() && matches!(bytes[0], 0xf1..=0xf3) {
-        // IRLIST / IRBLOCK / IRBLOCKR: a serialized IR tree or block payload
+    use crate::vm::Bytecode::{self, IRBLOCK, IRBLOCKR, IRLIST, IRLISTR};
+    if bytes.first().is_some_and(|&op| {
+        matches!(
+            Bytecode::try_from_u8(op),
+            Ok(IRLISTR | IRBLOCK | IRBLOCKR | IRLIST)
+        )
+    }) {
         return Ok(FileKind::BlobIr);
     }
     Ok(FileKind::BlobBytecode)
@@ -63,7 +68,7 @@ fn detect_kind(path: &Path) -> Result<FileKind, String> {
 
 fn show_views_for(kind: FileKind) -> (&'static [&'static str], &'static str) {
     match kind {
-        FileKind::Source => (&["tokens", "ir", "asm", "lang"], "lang"),
+        FileKind::Source => (&["tokens", "ir", "asm", "lang", "source-body"], "lang"),
         FileKind::BlobIr | FileKind::BlobBytecode => (&["hex", "raw", "asm", "map"], "asm"),
         FileKind::Container | FileKind::Elf => {
             (&["header", "sections", "memory", "image", "hex"], "header")
@@ -192,7 +197,7 @@ fn show_source(
             }
             show_tokens(&source, json, policy)
         }
-        "ir" | "asm" | "lang" => {
+        "ir" | "asm" | "lang" | "source-body" => {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -223,6 +228,11 @@ fn show_source(
             let mut out = String::new();
             let mut ok = 0usize;
             let mut failed = 0usize;
+            let views = TextViews {
+                lang: view == "lang",
+                source_body: view == "source-body",
+                tab: indent_tab,
+            };
             for decl in &decls {
                 if let Some(n) = name
                     && decl.name != n
@@ -238,7 +248,15 @@ fn show_source(
                     continue;
                 }
                 out.push_str(&format!("== {} ==\n", decl.name));
-                match inspect_fn(file, &work_source, &decl.name, &bodies, &headers, policy) {
+                match inspect_fn(
+                    file,
+                    &work_source,
+                    &decl.name,
+                    &bodies,
+                    &headers,
+                    views,
+                    policy,
+                ) {
                     Ok(insp) => {
                         let section = match view {
                             "ir" => ir_text(&insp)?,
@@ -248,7 +266,8 @@ fn show_source(
                                 crate::vm::lang::asm::disassemble_bytecode_asm(&insp.runtime)
                                     .map_err(|e| e.to_string())?
                             ),
-                            _ => lang_text(&insp, indent_tab, policy)?,
+                            "source-body" => lang_text(insp.source_body.as_deref()),
+                            _ => lang_text(insp.lang.as_deref()),
                         };
                         out.push_str(&section);
                         out.push('\n');
@@ -296,23 +315,11 @@ fn ir_text(insp: &FnInspect) -> Result<String, String> {
     })
 }
 
-fn lang_text(
-    insp: &FnInspect,
-    indent_tab: bool,
-    policy: &chain_policy::ChainPolicy,
-) -> Result<String, String> {
-    Ok(match &insp.ircodes {
-        Some(ir) => {
-            let text = if indent_tab {
-                crate::vm::lang::format_ircode_to_lang_indent(ir, insp.smap.as_ref(), "\t", policy)
-            } else {
-                crate::vm::lang::format_ircode_to_lang(ir, insp.smap.as_ref(), policy)
-            }
-            .map_err(|e| e.to_string())?;
-            format!("{text}\n")
-        }
+fn lang_text(text: Option<&str>) -> String {
+    match text {
+        Some(text) => format!("{text}\n"),
         None => "(bytecode-encoded function: only disassembly is available)\n".to_string(),
-    })
+    }
 }
 
 fn show_tokens(source: &str, json: bool, policy: &chain_policy::ChainPolicy) -> Result<(), String> {

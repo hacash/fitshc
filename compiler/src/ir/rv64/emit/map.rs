@@ -864,6 +864,7 @@ impl<'a> Lower<'a> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         let ms = map_receiver_slot(&*n.subx, self.slot, Bytecode::INSERT, policy)?;
+        let cell = self.capture_receiver(ms, &n.suby);
         let kind = self.map_kind_of_slot(ms);
         let (kty, kbefore, kent) = self.emit_map_key_eval(&*n.suby, Bytecode::INSERT, policy)?;
         self.emit_map_value_stage(&*n.subz, kind, Bytecode::INSERT, policy)?;
@@ -876,11 +877,12 @@ impl<'a> Lower<'a> {
             false,
             policy,
         )?;
-        let zero = self.map_zero.get(ms).copied().unwrap_or(false);
+        let zero =
+            cell == self.slot_offset(ms as u8) && self.map_zero.get(ms).copied().unwrap_or(false);
         self.map_zero_kill_all();
         if zero {
             let obj = self.push_vreg();
-            self.ctr_map_load_obj(ms, obj);
+            self.asm.ld(obj, S0, cell);
             let (kptr, klen) = self.map_load_key_regs();
             let vb = self.push_vreg();
             let va = self.push_vreg();
@@ -905,7 +907,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let obj = self.push_vreg();
-        self.ctr_map_load_obj(ms, obj);
+        self.asm.ld(obj, S0, cell);
         let pos = self.push_vreg();
         let found = self.push_vreg();
         {
@@ -999,6 +1001,7 @@ impl<'a> Lower<'a> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         let ms = map_receiver_slot(&*n.subx, self.slot, Bytecode::ITEMSET, policy)?;
+        let cell = self.capture_receiver(ms, &n.suby);
         let kind = self.map_kind_of_slot(ms);
         let (kty, kbefore, kent) = self.emit_map_key_eval(&*n.suby, Bytecode::ITEMSET, policy)?;
         self.emit_map_value_stage(&*n.subz, kind, Bytecode::ITEMSET, policy)?;
@@ -1011,7 +1014,8 @@ impl<'a> Lower<'a> {
             true,
             policy,
         )?;
-        let zero = self.map_zero.get(ms).copied().unwrap_or(false);
+        let zero =
+            cell == self.slot_offset(ms as u8) && self.map_zero.get(ms).copied().unwrap_or(false);
         self.map_zero_kill_all();
         if zero {
             for _ in 0..2 {
@@ -1023,7 +1027,7 @@ impl<'a> Lower<'a> {
         }
         // vstack: kptr, klen (direct mode)
         let obj = self.push_vreg();
-        self.ctr_map_load_obj(ms, obj);
+        self.asm.ld(obj, S0, cell);
         let pos = self.push_vreg();
         let found = self.push_vreg();
         let klen = loc_reg(self.vstack[self.vstack.len() - 4]);
@@ -1053,11 +1057,12 @@ impl<'a> Lower<'a> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         let ms = map_receiver_slot(&*n.subx, self.slot, Bytecode::REMOVE, policy)?;
+        let cell = self.capture_receiver(ms, &n.suby);
         self.map_zero_kill_all(); // the mutation ends any len-zero fact
         self.emit_map_key(&*n.suby, Bytecode::REMOVE, policy)?;
         // vstack: kptr, klen (direct mode)
         let obj = self.push_vreg();
-        self.ctr_map_load_obj(ms, obj);
+        self.asm.ld(obj, S0, cell);
         let pos = self.push_vreg();
         let found = self.push_vreg();
         let klen = loc_reg(self.vstack[self.vstack.len() - 4]);
@@ -1081,11 +1086,12 @@ impl<'a> Lower<'a> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         let ms = map_receiver_slot(&*n.subx, self.slot, Bytecode::HASKEY, policy)?;
+        let cell = self.capture_receiver(ms, &n.suby);
         self.map_zero_kill_all(); // any other map operation ends the fact
         self.emit_map_key(&*n.suby, Bytecode::HASKEY, policy)?;
         // vstack: kptr, klen (direct mode)
         let obj = self.push_vreg();
-        self.ctr_map_load_obj(ms, obj);
+        self.asm.ld(obj, S0, cell);
         let pos = self.push_vreg();
         let found = self.push_vreg();
         let klen = loc_reg(self.vstack[self.vstack.len() - 4]);
@@ -1110,12 +1116,13 @@ impl<'a> Lower<'a> {
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
         let ms = map_receiver_slot(&*n.subx, self.slot, Bytecode::ITEMGET, policy)?;
+        let cell = self.capture_receiver(ms, &n.suby);
         self.map_zero_kill_all(); // any other map operation ends the fact
         let kind = self.map_kind_of_slot(ms);
         self.emit_map_key(&*n.suby, Bytecode::ITEMGET, policy)?;
         // vstack: kptr, klen (direct mode)
         let obj = self.push_vreg();
-        self.ctr_map_load_obj(ms, obj);
+        self.asm.ld(obj, S0, cell);
         let pos = self.push_vreg();
         let found = self.push_vreg();
         let klen = loc_reg(self.vstack[self.vstack.len() - 4]);

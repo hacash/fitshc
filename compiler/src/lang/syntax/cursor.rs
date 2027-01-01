@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct Cursor {
     tokens: Vec<Token>,
     idx: usize,
@@ -24,6 +25,26 @@ impl Cursor {
             idx: 0,
             spans,
         }
+    }
+
+    /// The validated token range is parsed again only for bindings whose
+    /// value depends on local declarations or temporary allocation.
+    pub(super) fn bind_body(
+        &self,
+        start: usize,
+        visible: &HashMap<String, SymbolEntry>,
+    ) -> (Self, HashMap<String, SymbolEntry>) {
+        let tokens = &self.tokens[start..self.idx];
+        let symbols = tokens
+            .iter()
+            .filter_map(Token::ident_text)
+            .filter_map(|name| visible.get(name).map(|sym| (name.to_owned(), sym.clone())))
+            .collect();
+        let spans = self
+            .spans
+            .get(start..self.idx.min(self.spans.len()))
+            .unwrap_or_default();
+        (Self::with_spans(tokens.to_vec(), spans.to_vec()), symbols)
     }
 
     pub(super) fn at_end(&self) -> bool {
@@ -162,7 +183,13 @@ impl Cursor {
             .find(|t| !matches!(t, Token::Partition(',')));
         if matches!(
             next,
-            None | Some(Token::Partition(')' | '}' | ']') | Token::Operator(_))
+            None | Some(
+                Token::Partition(')' | '}' | ']' | '?' | '[')
+                    | Token::Operator(_)
+                    | Token::Keyword(
+                        KwTy::As | KwTy::Is | KwTy::Dot | KwTy::And | KwTy::Or | KwTy::Colon
+                    )
+            )
         ) {
             return false;
         }

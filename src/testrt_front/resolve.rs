@@ -255,6 +255,40 @@ fn static_submit_call_name(
     Ok(None)
 }
 
+/// The body parser validates the expressions. Split only at separators
+/// in the enclosing call, including when an argument is a literal with
+/// its own braces or brackets, or has a map<K, V> type annotation.
+fn call_arguments(tokens: &[Token], open: usize) -> Option<Vec<Vec<Token>>> {
+    use crate::vm::OpTy;
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut map_type = false;
+    let mut start = open + 1;
+    for (i, token) in tokens.iter().enumerate().skip(start) {
+        match token {
+            Token::Partition(')' | ',') if depth == 0 && !map_type => {
+                if i > start {
+                    args.push(tokens[start..i].to_vec());
+                }
+                if matches!(token, Token::Partition(')')) {
+                    return Some(args);
+                }
+                start = i + 1;
+            }
+            Token::Partition('(' | '[' | '{') => depth += 1,
+            Token::Partition(')' | ']' | '}') => depth = depth.checked_sub(1)?,
+            Token::Operator(OpTy::LT)
+                if depth == 0 && matches!(tokens[i - 1], Token::Keyword(KwTy::Map)) =>
+            {
+                map_type = true;
+            }
+            Token::Operator(OpTy::GT) => map_type = false,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Collect the main points of a token stream (statement order).
 pub(super) fn collect_main_points(
     tokens: &[Token],
@@ -266,47 +300,11 @@ pub(super) fn collect_main_points(
             continue;
         }
         let line = spans.get(i).map(|s| s.line).unwrap_or(0);
-        let name = match tokens.get(i + 2) {
-            Some(Token::Identifier(n)) => n.clone(),
-            _ => continue, // unreachable: is_main_open pinned an identifier
-        };
-        let mut args: Vec<Vec<Token>> = Vec::new();
-        let mut cur: Vec<Token> = Vec::new();
-        let mut j = i + 4;
-        // `main.tx()` — no arguments at all.
-        if matches!(tokens.get(j), Some(Token::Partition(')'))) {
-            out.push(MainPointRef { name, args, line });
+        let Some(name) = crate::vm::lang::selector_name_text(&tokens[i + 2]) else {
             continue;
-        }
-        let mut depth = 1usize;
-        let mut closed = false;
-        while let Some(t) = tokens.get(j) {
-            match t {
-                Token::Partition('(') => {
-                    depth += 1;
-                    cur.push(t.clone());
-                }
-                Token::Partition(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        closed = true;
-                        break;
-                    }
-                    cur.push(t.clone());
-                }
-                Token::Partition(',') if depth == 1 => {
-                    args.push(std::mem::take(&mut cur));
-                }
-                _ => cur.push(t.clone()),
-            }
-            j += 1;
-        }
-        if !closed {
-            return Err(format!("line {line}: main.{name}(…) is not closed"));
-        }
-        if !cur.is_empty() || !args.is_empty() {
-            args.push(cur);
-        }
+        };
+        let args = call_arguments(tokens, i + 3)
+            .ok_or_else(|| format!("line {line}: main.{name}(…) is not closed"))?;
         out.push(MainPointRef { name, args, line });
     }
     Ok(out)
@@ -324,39 +322,7 @@ pub(super) fn check_deploy_site_arity(tokens: &[Token], spans: &[TokenSpan]) -> 
             continue;
         }
         let line = spans.get(i).map(|s| s.line).unwrap_or(0);
-        let mut depth = 0usize;
-        let mut args = 0usize;
-        let mut cur_nonempty = false;
-        let mut j = i + 3; // sitting on the hook's '('
-        while let Some(t) = tokens.get(j) {
-            match t {
-                Token::Partition('(') => {
-                    depth += 1;
-                    if depth > 1 {
-                        cur_nonempty = true;
-                    }
-                }
-                Token::Partition(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if cur_nonempty {
-                            args += 1;
-                        }
-                        break;
-                    }
-                    cur_nonempty = true;
-                }
-                Token::Partition(',') if depth == 1 => {
-                    if cur_nonempty {
-                        args += 1;
-                    }
-                    cur_nonempty = false;
-                }
-                _ => cur_nonempty = true,
-            }
-            j += 1;
-        }
-        if args > 2 {
+        if call_arguments(tokens, i + 3).is_some_and(|args| args.len() > 2) {
             return Err(format!(
                 "line {line}: test.deploy takes at most 2 arguments"
             ));

@@ -94,7 +94,7 @@ impl<'a> Lower<'a> {
             Ty::Bytes | Ty::Address => 2,
             _ => Self::entries_of_width(self.int_width(sub, policy)),
         };
-        let tag_d = match self.vstack.len().checked_sub(entries) {
+        let tag_d = match self.register_group_base(entries) {
             Some(d) => d,
             None => {
                 return fail!(
@@ -186,11 +186,7 @@ impl<'a> Lower<'a> {
         self.eval_int(&*n.subx, policy)?;
         if mnil {
             // Nil → the strict extractor's CastParamFail(72)
-            let depth = match self
-                .vstack
-                .len()
-                .checked_sub(Self::entries_of_width(Some(w)))
-            {
+            let depth = match self.register_group_base(Self::entries_of_width(Some(w))) {
                 Some(d) => d,
                 None => {
                     return fail!(
@@ -293,7 +289,7 @@ impl<'a> Lower<'a> {
     /// two work registers (r, bit) ride above it; r < 2^64 so r*r needs
     /// mul+mulhu. sc1/sc2 hold the square halves (never pool positions).
     pub(crate) fn emit_sqrt128(&mut self, op: Bytecode) -> Ret<()> {
-        let base = match self.vstack.len().checked_sub(2) {
+        let base = match self.register_group_base(2) {
             Some(b) => b,
             None => {
                 return fail!(
@@ -667,7 +663,7 @@ impl<'a> Lower<'a> {
                     if lhs_nil && rhs_nil {
                         let s2 = self.asm.sc2;
                         self.asm.lbu(s1, S0, self.flag_off[idx as usize]);
-                        let td = match self.vstack.len().checked_sub(er) {
+                        let td = match self.register_group_base(er) {
                             Some(d) => d,
                             None => {
                                 return fail!(
@@ -683,7 +679,7 @@ impl<'a> Lower<'a> {
                         self.asm.lbu(s1, S0, self.flag_off[idx as usize]);
                         self.asm.beq(s1, ZERO, t90);
                     } else {
-                        let td = match self.vstack.len().checked_sub(er) {
+                        let td = match self.register_group_base(er) {
                             Some(d) => d,
                             None => {
                                 return fail!(
@@ -734,7 +730,7 @@ impl<'a> Lower<'a> {
                 let er = Self::entries_of_width(wr);
                 let mut tag_depth = None;
                 if rhs_nil {
-                    tag_depth = Some(match self.vstack.len().checked_sub(er) {
+                    tag_depth = Some(match self.register_group_base(er) {
                         Some(d) => d,
                         None => {
                             return fail!(

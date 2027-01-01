@@ -13,16 +13,10 @@ impl<'a> Lower<'a> {
         label: usize,
         policy: &chain_policy::ChainPolicy,
     ) -> Ret<()> {
-        if let Some(w) = node.as_wrap_one() {
-            return self.branch_cond(&*w.node, when_true, label, policy);
-        }
         // struct wrapper transparency (a field-read condition —
         // `if q.x > 0` — branches on its ITEMGET subtree like eval does).
-        if let Some(n) = node.as_typed() {
-            return self.branch_cond(&*n.node, when_true, label, policy);
-        }
-        if let Some(f) = node.as_field_read() {
-            return self.branch_cond(&*f.read, when_true, label, policy);
+        if let Some(inner) = node.expanded() {
+            return self.branch_cond(inner, when_true, label, policy);
         }
         let op = Bytecode::try_from_u8(node.bytecode())
             .map_err(|e| format!("rv64 lower: {e}"))
@@ -293,10 +287,6 @@ impl<'a> Lower<'a> {
         // flatten the OR tree into its comparison leaves
         let mut leaves: Vec<&FitIR> = Vec::new();
         fn flatten_or<'n>(node: &'n FitIR, out: &mut Vec<&'n FitIR>) {
-            if let Some(w) = node.as_wrap_one() {
-                flatten_or(&*w.node, out);
-                return;
-            }
             if Bytecode::try_from_u8(node.bytecode()).ok() == Some(Bytecode::OR)
                 && let Some(d) = node.as_double()
             {
@@ -332,7 +322,7 @@ impl<'a> Lower<'a> {
             }
             // structural identity of the shared x: the serialized prefix
             // form is a pure function of the subtree
-            let key = xnode.serialize()?;
+            let key = crate::ir::lower(xnode)?.serialize()?;
             match &x_key {
                 None => {
                     x_key = Some(key);
@@ -486,12 +476,11 @@ impl<'a> Lower<'a> {
 
     /// The single `PUT slot ← expr` statement of a then-arm, or None.
     pub(crate) fn single_put_arm<'n>(&self, arm: &'n FitIR) -> Option<&'n IRNodeParam1Single> {
-        if let Some(w) = arm.as_wrap_one() {
-            return self.single_put_arm(&*w.node);
-        }
         match Bytecode::try_from_u8(arm.bytecode()) {
             Ok(Bytecode::PUT) => arm.as_param1_single(),
-            Ok(Bytecode::IRBLOCK) | Ok(Bytecode::IRBLOCKR) | Ok(Bytecode::IRLIST) => {
+            Ok(Bytecode::IRBLOCK)
+            | Ok(Bytecode::IRBLOCKR)
+            | Ok(Bytecode::IRLIST | Bytecode::IRLISTR) => {
                 let arr = arm.as_array()?;
                 if arr.subs.len() == 1 {
                     self.single_put_arm(&*arr.subs[0])

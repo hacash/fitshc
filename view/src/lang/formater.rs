@@ -5,6 +5,26 @@ pub trait PrintExtension: IRExtension + Clone + Sized {
     /// hidden temporaries. A VM-only body has no such source declarations.
     const REBUILDS_LOCALS: bool = false;
 
+    /// Temporaries allocated implicitly when this operation is reparsed,
+    /// followed by the source inputs that may declare locals of their own.
+    fn frame_inputs(&self) -> (std::ops::Range<u8>, Vec<&IR<Self>>) {
+        (0..0, Vec::new())
+    }
+
+    /// An explicit local type affects how subsequent field accesses compile.
+    fn local_type(&self) -> Option<String> {
+        None
+    }
+
+    /// Resolve optional names against this frozen source tree. The frontend
+    /// validates occurrence positions and literal bytes before returning them.
+    fn source_constants<'a>(
+        _body: &'a IRNodeArray<Self>,
+        _map: &'a SourceMap,
+    ) -> Vec<(&'a IR<Self>, &'a std::sync::Arc<str>)> {
+        Vec::new()
+    }
+
     fn print_extension(&self, formatter: &Formater<'_, Self>) -> String;
     fn parenthesized(&self) -> bool {
         false
@@ -35,14 +55,97 @@ impl<'a, X> From<&'a IRNodeArray<X>> for PrintTarget<'a, X> {
     }
 }
 
+/// Only used during a print. Depth counts explicit blocks between an
+/// early value write and its result block, independently of indentation.
+#[derive(Clone, Copy)]
+struct ResultExit {
+    slot: u8,
+    depth: usize,
+}
+
+#[derive(Default)]
+struct ExitShape {
+    writes: bool,
+    overlaps: bool,
+    other_exit: bool,
+}
+
+impl ResultExit {
+    fn nested(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+
+    fn written_value<X>(self, node: &IR<X>) -> Option<&IR<X>> {
+        let put = node.as_param1_single()?;
+        (put.inst == Bytecode::PUT && put.para == self.slot).then_some(&*put.subx)
+    }
+
+    fn early_value<X>(self, block: &IRNodeArray<X>) -> Option<&IR<X>> {
+        if block.inst == Bytecode::IRBLOCK
+            && let [put, leave] = block.subs.as_slice()
+            && matches!(&**leave, IR::IRLEAVE { depth, value: None } if usize::from(*depth) == self.depth)
+        {
+            return self.written_value(put);
+        }
+        None
+    }
+
+    fn inspect<X: PrintExtension>(self, node: &IR<X>, shape: &mut ExitShape) {
+        use Bytecode::*;
+        if let Some(value) = node.as_array().and_then(|a| self.early_value(a)) {
+            shape.writes = true;
+            self.nested().inspect(value, shape);
+            return;
+        }
+        if let IR::IRLEAVE { depth, .. } = node
+            && usize::from(*depth) + 1 == self.depth
+        {
+            // A hand-written exit also targets this block. It cannot
+            // acquire a value on the basis of a different branch's PUT.
+            shape.other_exit = true;
+        }
+        if let Some(value) = self.written_value(node)
+            && value
+                .as_ext()
+                .and_then(PrintExtension::local_type)
+                .is_some()
+        {
+            shape.overlaps = true;
+        }
+        if let Some(ext) = node.as_ext() {
+            let (temps, inputs) = ext.frame_inputs();
+            shape.overlaps |= temps.contains(&self.slot);
+            for input in inputs {
+                self.inspect(input, shape);
+            }
+        } else {
+            let children = if matches!(node.opcode(), Some(IRBLOCK | IRBLOCKR)) {
+                self.nested()
+            } else {
+                self
+            };
+            node.for_each_child(|child| children.inspect(child, shape));
+        }
+    }
+}
+
 /// Handles descriptive decompilation and formatting logic.
 #[derive(Clone)]
 pub struct Formater<'a, X = Infallible> {
     hosts: vmwire::catalog::HostInterface,
-    marker: PhantomData<X>,
+    constants: Option<Rc<ConstantNames<X>>>,
+    result_exit: Option<ResultExit>,
     policy: chain_policy::ChainPolicy,
     opt: PrintOption<'a>,
 }
+
+// Nodes stay borrowed for one print session. Display order can differ from
+// source preorder, so index only the constants in that session. No addresses
+// are persisted in the source map or used to access an operand.
+type ConstantNames<X> = std::collections::HashMap<*const IR<X>, std::sync::Arc<str>>;
 
 #[derive(Clone)]
 struct RecoveredLiteral {
@@ -51,9 +154,38 @@ struct RecoveredLiteral {
 }
 
 impl<'a, X: PrintExtension> Formater<'a, X> {
+    /// A parenthesized first and last operand do not enclose the expression.
+    /// Only reuse a pair whose matching close is the final token.
+    fn is_grouped(text: &str) -> bool {
+        let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            return false;
+        };
+        let mut depth = 0;
+        let mut quote = None;
+        let mut bytes = inner.bytes();
+        while let Some(byte) = bytes.next() {
+            if let Some(q) = quote {
+                if byte == b'\\' {
+                    bytes.next();
+                } else if byte == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match byte {
+                b'"' | b'\'' | b'\x60' => quote = Some(byte),
+                b'(' => depth += 1,
+                b')' if depth == 0 => return false,
+                b')' => depth -= 1,
+                _ => {}
+            }
+        }
+        depth == 0 && quote.is_none()
+    }
+
     fn ensure_braced_block(&self, s: &str) -> String {
         let t = s.trim();
-        if t.starts_with("({") && t.ends_with(')') {
+        if t.starts_with("({") && Self::is_grouped(t) {
             return t[1..t.len() - 1].trim().to_owned();
         }
         maybe!(t.starts_with('{'), t.to_owned(), format!("{{ {} }}", t))
@@ -61,7 +193,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
 
     fn ensure_else_body(&self, s: &str) -> String {
         let t = s.trim();
-        if (t.starts_with("({") || t.starts_with("(if ")) && t.ends_with(')') {
+        if (t.starts_with("({") || t.starts_with("(if ")) && Self::is_grouped(t) {
             return t[1..t.len() - 1].trim().to_owned();
         }
         maybe!(
@@ -74,7 +206,8 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         Self {
             opt: opt.clone(),
             hosts: Default::default(),
-            marker: PhantomData,
+            constants: None,
+            result_exit: None,
             policy,
         }
     }
@@ -87,7 +220,8 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     fn child(&self) -> Self {
         Self {
             hosts: self.hosts,
-            marker: PhantomData,
+            constants: self.constants.clone(),
+            result_exit: self.result_exit,
             policy: self.policy.clone(),
             opt: self.opt.child(),
         }
@@ -96,13 +230,22 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     fn with_tab(&self, t: usize) -> Self {
         Self {
             hosts: self.hosts,
-            marker: PhantomData,
+            constants: self.constants.clone(),
+            result_exit: self.result_exit,
             policy: self.policy.clone(),
             opt: self.opt.with_tab(t),
         }
     }
 
     pub fn slot_name_display(&self, slot: u8) -> String {
+        if let Some(name) = self
+            .opt
+            .declarations
+            .parameters
+            .and_then(|params| params.get(slot as usize))
+        {
+            return escape_ident_name(name);
+        }
         // Suppressed slots are prelude-bound without a `param { ... }` line:
         // their map name is never declared in the output, so it must not be
         // referenced either (`$n` slot syntax needs no declaration).
@@ -234,7 +377,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         None
     }
 
-    /// Shared shape: `IRLIST elem* count PACK*` where `count` encodes the number of `elem` nodes.
+    /// Shared shape: `IRLISTR elem* count PACK*` where `count` encodes the number of `elem` nodes.
     fn try_irlist_packed_prefix<'subs>(
         &self,
         inst: Bytecode,
@@ -242,7 +385,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         pack: Bytecode,
     ) -> Option<(usize, &'subs [Box<IR<X>>])> {
         use Bytecode::*;
-        if inst != IRLIST {
+        if inst != IRLISTR {
             return None;
         }
         let num = subs.len();
@@ -328,7 +471,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             return None;
         }
         for a in args {
-            if !a.hasretval() {
+            if !a.return_value() {
                 return None;
             }
         }
@@ -416,7 +559,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         //   `f(a, b)` would recompile to a *tuple*, a different value shape
         //   (and one a bytes-argument callee rejects).
         //
-        // `IRLIST` is left to `flatten_call_list` because it also covers real
+        // `IRLISTR` is left to `flatten_call_list` because it also covers real
         // list/map literals. Concat-argv *system* calls (native/action) take
         // the `system_call` branch above, where the compiler re-applies
         // `ArgPackMode::Concat`; printing those flat is required and faithful.
@@ -507,14 +650,48 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         Some(format!("{}log({})", self.line_prefix(), args.join(", ")))
     }
 
+    /// Newlines are whitespace, including when an inline block is folded
+    /// onto one line. Separate a leading index, call or constructor from
+    /// a preceding expression that could consume it as a postfix.
+    fn push_statement(buf: &mut String, previous: Option<&IR<X>>, text: &str) {
+        let needs_separator = previous.is_some_and(|prev| match text.trim_start().chars().next() {
+            // Even a statement if/while or a bare block goes through
+            // expression parsing. A following '[' would index its result.
+            Some('[') => !matches!(
+                prev.opcode(),
+                Some(IRBREAK | IRCONTINUE | IRBYTECODE | LOG1 | LOG2 | LOG3 | LOG4 | ABT | END)
+            ),
+            Some(delim @ ('(' | '{')) => {
+                let end = buf.trim_end();
+                let word = end
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
+                    .next()
+                    .unwrap_or_default();
+                let prefix = &end[..end.len() - word.len()];
+                end.ends_with('`')
+                    || (word
+                        .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '$'))
+                        && !(delim == '{' && prefix.ends_with('.'))
+                        && !prefix.ends_with(" as ")
+                        && KwTy::build(word).is_err())
+            }
+            _ => false,
+        });
+        if needs_separator {
+            buf.insert(buf.trim_end().len(), ';');
+        }
+        buf.push_str(text);
+        buf.push('\n');
+    }
+
     fn format_array_block(&self, arr: &IRNodeArray<X>) -> Option<String> {
         use Bytecode::*;
         let helper = DecompilationHelper::new(&self.opt);
-        if arr.inst != IRLIST && arr.inst != IRBLOCK && arr.inst != IRBLOCKR {
+        if !matches!(arr.inst, IRLIST | IRLISTR | IRBLOCK | IRBLOCKR) {
             return None;
         }
         let prefix = self.line_prefix();
-        if arr.inst == IRLIST {
+        if matches!(arr.inst, IRLIST | IRLISTR) {
             // `l[i] += v`: IRLIST[value, receiver, index, bytecode{..}, POP].
             // Must be recognized before the generic list/tuple/map/log shapes.
             if let Some((value, receiver, index, op)) = Self::compound_item_assign_parts(arr) {
@@ -522,7 +699,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                 let mut recvstr = self.print_inline(receiver);
                 if self.needs_postfix_lhs_wrap(receiver) {
                     let t = recvstr.trim();
-                    if !(t.starts_with('(') && t.ends_with(')')) {
+                    if !Self::is_grouped(t) {
                         recvstr = format!("({})", t);
                     }
                 }
@@ -607,6 +784,9 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             let frame = helper.sparse_frame(arr, body_start_idx);
             let has_body =
                 frame.is_some() || param_line.is_some() || body_start_idx < arr.subs.len();
+            if !has_body && self.opt.declarations.parameters.is_some() {
+                return Some(buf);
+            }
             if has_body {
                 // Top-level fitsh has no wrapper braces: the irblock is a
                 // serialization artifact, so root statements print at indent 0
@@ -616,13 +796,34 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     buf.push('\n');
                 }
                 item.opt.pin_named_slots = frame.is_some();
+                let mut previous = None;
                 if let Some(SparseFrame::Reserved(alloc)) = frame {
-                    buf.push_str(&item.format_param1(alloc));
+                    if item.opt.declarations.parameters.is_some() && alloc.para > 0 {
+                        // With a prelude injected before this text, local_alloc
+                        // would survive as an extra runtime instruction.
+                        let mut index = 0;
+                        let name = loop {
+                            let name = format!("_ir_frame_{index}");
+                            if !item.opt.declarations.contains_name(&name)
+                                && !item.opt.map.is_some_and(|m| m.contains_name(&name))
+                            {
+                                break name;
+                            }
+                            index += 1;
+                        };
+                        buf.push_str(&format!("var {name} ${}", alloc.para - 1));
+                    } else {
+                        buf.push_str(&item.format_param1(alloc));
+                        // A printed local_alloc can absorb a leading list
+                        // just like a call in the original statement list.
+                        previous = arr.subs[..body_start_idx].last().map(Box::as_ref);
+                    }
                     buf.push('\n');
                 }
                 if let Some(line) = param_line {
                     buf.push_str(&line);
                     buf.push('\n');
+                    previous = None;
                 } else {
                     // Without `param { ... }` (root trimmed, param-unpack not), decompiled SourceMap
                     // names would be unbound; pre-mark param slots so later PUTs keep statement form.
@@ -645,8 +846,14 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     }
                 }
                 for a in &arr.subs[body_start_idx..] {
-                    buf.push_str(&item.print(&**a));
-                    buf.push('\n');
+                    // An entry guard is regenerated by the signature. It
+                    // contributes no statement or separator to the body.
+                    let text = item.print(&**a);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    Self::push_statement(&mut buf, previous, &text);
+                    previous = Some(&**a);
                 }
                 if buf.ends_with('\n') {
                     buf.pop();
@@ -701,6 +908,63 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                 }
             }
 
+            let mut item = self.child();
+            if let Some(exit) = self.result_exit
+                && matches!(arr.inst, IRBLOCK | IRBLOCKR)
+            {
+                item.result_exit = Some(exit.nested());
+                if let Some(value) = exit.early_value(arr) {
+                    let value = item.print_inline(value);
+                    return Some(format!("{prefix}{{ ir_leave({}, {value}) }}", exit.depth));
+                }
+            }
+
+            // A result written on an early exit is read *after* the block
+            // it leaves. A declaration at that first PUT would disappear
+            // with the exiting branch, along with its inferred type.
+            if arr.inst == IRBLOCKR
+                && let [body, result] = arr.subs.as_slice()
+                && let Some(block) = body.as_array()
+                && block.inst == IRBLOCK
+                && let Some(get) = result.as_param1()
+                && get.inst == GET
+            {
+                let slot = get.para;
+                let exit = ResultExit { slot, depth: 0 };
+                let mut shape = ExitShape::default();
+                exit.inspect(body, &mut shape);
+                if shape.writes {
+                    if shape.overlaps
+                        && !shape.other_exit
+                        && block
+                            .subs
+                            .last()
+                            .is_some_and(|tail| exit.written_value(tail).is_some())
+                    {
+                        // This slot still holds a typed local or a temporary
+                        // while a return expression is evaluated. Carry its
+                        // value out of that scope, then write the original
+                        // slot once. Neither block depth nor frame size grows.
+                        self.opt.suppress_slot_name(slot);
+                        self.opt.mark_slot_put(slot);
+                        let mut inner = item.clone();
+                        inner.result_exit = Some(exit);
+                        let block = inner.format_array_block(block)?;
+                        let indent = item.line_prefix();
+                        let result = item.print(&**result);
+                        return Some(format!(
+                            "{prefix}({{\n{indent}${slot} = ({})\n{result}\n{prefix}}})",
+                            block.trim()
+                        ));
+                    }
+                    if self.opt.mark_slot_put(slot) {
+                        self.opt.suppress_slot_name(slot);
+                        buf.push_str(&item.line_prefix());
+                        buf.push_str(&format!("var ${slot} ${slot}\n"));
+                    }
+                }
+            }
+            let mut previous = None;
             for (i, a) in arr.subs.iter().enumerate() {
                 if let (Some(pidx), Some(line)) = (param_rewrite_idx, &param_rewrite_line)
                     && i == pidx
@@ -709,14 +973,25 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     buf.push('\n');
                     continue;
                 }
-                buf.push_str(&self.child().print(&**a));
-                buf.push('\n');
+                let node = if i + 1 == arr.subs.len()
+                    && let Some(exit) = self.result_exit
+                    && exit.depth == 0
+                {
+                    exit.written_value(a)?
+                } else {
+                    &**a
+                };
+                Self::push_statement(&mut buf, previous, &item.print(node));
+                previous = Some(node);
             }
             buf.push_str(&self.opt.indent.repeat(self.opt.tab));
         }
         buf.push('}');
+        // A value block containing an inline exit may be followed by another
+        // operand. Parentheses keep the parser from reading it as a statement
+        // block. The same spelling in a string only adds redundant grouping.
         Some(maybe!(
-            arr.inst == IRBLOCKR && !self.opt.inline_mode,
+            arr.inst == IRBLOCKR && (!self.opt.inline_mode || buf.contains("ir_leave(")),
             format!("({})", buf),
             buf
         ))
@@ -847,8 +1122,24 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             return None;
         }
         let pre = self.line_prefix();
-        let args = self.build_call_args(&*pss.subx, false, None);
         let call = decode_user_call_site(code, &pss.para).ok()?;
+        // PNIL may be a real argument, and PACKTUPLE may be the one tuple
+        // the callee expects. Preserve both when the declaration requires
+        // one argument. Other packed forms retain their canonical spelling.
+        let single = self
+            .opt
+            .declarations
+            .call_arity
+            .and_then(|lookup| lookup(call))
+            .map_or_else(
+                || self.opt.map.is_some_and(|map| map.has_single_arg(call)),
+                |arity| arity == 1,
+            );
+        let args = if single {
+            self.print_inline(&pss.subx)
+        } else {
+            self.build_call_args(&pss.subx, false, None)
+        };
         let short = self.opt.call_short_syntax && self.opt.context == PrintContext::Stmt;
         let body = self.render_call_spec(call, &args, short);
         Some(format!("{}{}", pre, body))
@@ -882,68 +1173,49 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     });
                 }
                 CU8 | CU16 | CU32 | CU64 | CU128 | CBYTES | RET | ERR | AST => {
-                    let literal = self.literal_from_node(&*s.subx);
-                    let substr = match &literal {
-                        Some(lit) => self.const_substituted_text(&lit.text),
-                        None => self.print_inline(&*s.subx),
-                    };
+                    let substr = self.print_inline(&s.subx);
+                    // An identifier or a literal already carrying a width
+                    // cannot take another suffix. Keep the explicit cast.
+                    let literal = self
+                        .literal_from_node(&s.subx)
+                        .filter(|literal| literal.text == substr);
                     let operand = maybe!(
                         self.needs_postfix_lhs_wrap(&*s.subx),
                         {
                             let t = substr.trim();
-                            maybe!(
-                                t.starts_with('(') && t.ends_with(')'),
-                                substr.clone(),
-                                format!("({})", substr)
-                            )
+                            maybe!(Self::is_grouped(t), substr.clone(), format!("({})", substr))
                         },
                         substr.clone()
                     );
                     return Some(match s.inst {
-                        CU8 => {
-                            if self.opt.simplify_numeric_as_suffix
-                                && Self::can_use_numeric_suffix(literal.as_ref())
+                        CU8 | CU16 | CU32 | CU64 | CU128 => {
+                            let target = Self::integer_cast(s.inst)?;
+                            let target_bits = target.uint_bits()?;
+                            // The frontend rejects an out-of-range literal
+                            // cast while a named input must fault at runtime.
+                            if self.can_bind_literals()
+                                && let Some((base, casts)) = self.bare_uint(node)
+                                && ir_literal_value(node, &self.policy)
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
                             {
-                                format!("{}{}{}", pre, operand, "u8")
-                            } else {
-                                format!("{}{} as u8", pre, operand)
+                                return Some(format!(
+                                    "{pre}{}",
+                                    self.runtime_literal(base, &casts)
+                                ));
                             }
-                        }
-                        CU16 => {
-                            if self.opt.simplify_numeric_as_suffix
-                                && Self::can_use_numeric_suffix(literal.as_ref())
-                            {
-                                format!("{}{}{}", pre, operand, "u16")
-                            } else {
-                                format!("{}{} as u16", pre, operand)
-                            }
-                        }
-                        CU32 => {
-                            if self.opt.simplify_numeric_as_suffix
-                                && Self::can_use_numeric_suffix(literal.as_ref())
-                            {
-                                format!("{}{}{}", pre, operand, "u32")
-                            } else {
-                                format!("{}{} as u32", pre, operand)
-                            }
-                        }
-                        CU64 => {
-                            if self.opt.simplify_numeric_as_suffix
-                                && Self::can_use_numeric_suffix(literal.as_ref())
-                            {
-                                format!("{}{}{}", pre, operand, "u64")
-                            } else {
-                                format!("{}{} as u64", pre, operand)
-                            }
-                        }
-                        CU128 => {
-                            if self.opt.simplify_numeric_as_suffix
-                                && Self::can_use_numeric_suffix(literal.as_ref())
-                            {
-                                format!("{}{}{}", pre, operand, "u128")
-                            } else {
-                                format!("{}{} as u128", pre, operand)
-                            }
+                            // A suffix rejects a narrowing overflow at parse
+                            // time and elides the natural wide encoding's cast.
+                            // Both cases require an explicit runtime cast.
+                            let suffix = self.opt.simplify_numeric_as_suffix
+                                && s.subx.opcode() != Some(s.inst)
+                                && literal
+                                    .as_ref()
+                                    .and_then(|l| l.ty?.uint_bits())
+                                    .is_some_and(|bits| bits <= target_bits);
+                            let separator = if suffix { "" } else { " as " };
+                            format!("{pre}{operand}{separator}{}", target.name())
                         }
                         CBYTES => format!("{}{} as bytes", pre, operand),
                         RET | ERR | AST => {
@@ -967,7 +1239,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     };
                     if need_wrap {
                         let t = substr.trim();
-                        if !(t.starts_with('(') && t.ends_with(')')) {
+                        if !Self::is_grouped(t) {
                             substr = format!("({})", substr);
                         }
                     }
@@ -1000,7 +1272,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                 let mut subxstr = self.print_inline(&*d.subx);
                 if self.needs_postfix_lhs_wrap(&*d.subx) {
                     let t = subxstr.trim();
-                    if !(t.starts_with('(') && t.ends_with(')')) {
+                    if !Self::is_grouped(t) {
                         subxstr = format!("({})", t);
                     }
                 }
@@ -1022,7 +1294,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                 let mut subxstr = self.print_inline(&*t.subx);
                 if self.needs_postfix_lhs_wrap(&*t.subx) {
                     let tstr = subxstr.trim();
-                    if !(tstr.starts_with('(') && tstr.ends_with(')')) {
+                    if !Self::is_grouped(tstr) {
                         subxstr = format!("({})", tstr);
                     }
                 }
@@ -1075,7 +1347,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         None
     }
 
-    fn _cast_value_ty(inst: Bytecode) -> Option<ValueTy> {
+    fn integer_cast(inst: Bytecode) -> Option<ValueTy> {
         use Bytecode::*;
         match inst {
             CU8 => Some(ValueTy::U8),
@@ -1087,6 +1359,50 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         }
     }
 
+    /// Find the literal token underneath an unsigned cast chain. A named
+    /// input already prevents the parser from folding the expression.
+    fn bare_uint<'n>(&self, mut node: &'n IR<X>) -> Option<(&'n IR<X>, Vec<ValueTy>)> {
+        use Bytecode::*;
+        let mut casts = Vec::new();
+        loop {
+            if self.source_constant_name(node).is_some() {
+                return None;
+            }
+            match node.opcode()? {
+                P0 | P1 | P2 | P3 | PU8 | PU16 => return Some((node, casts)),
+                PBUF | PBUFL | PNBUF | PTRUE | PFALSE if !casts.is_empty() => {
+                    return Some((node, casts));
+                }
+                inst => {
+                    casts.push(Self::integer_cast(inst)?);
+                    node = &node.as_single()?.subx;
+                }
+            }
+        }
+    }
+
+    fn can_bind_literals(&self) -> bool {
+        self.opt.recover_literals && *self.opt.print_depth.borrow() > 0
+    }
+
+    fn runtime_literal(&self, base: &IR<X>, casts: &[ValueTy]) -> String {
+        // A const declaration can elide same-width conversions. Bind
+        // only the base and replay the original casts on the expression.
+        let mut text = self.print_inline(base);
+        if !self
+            .opt
+            .map
+            .is_some_and(|m| m.get_const_value(&text).is_some())
+        {
+            text = self.opt.preserve_literal(&text);
+        }
+        for ty in casts.iter().rev() {
+            text.push_str(" as ");
+            text.push_str(ty.name());
+        }
+        text
+    }
+
     fn can_use_numeric_suffix(literal: Option<&RecoveredLiteral>) -> bool {
         literal
             .and_then(|lit| lit.ty)
@@ -1094,7 +1410,12 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     }
 
     fn literal_from_node(&self, node: &IR<X>) -> Option<RecoveredLiteral> {
-        if !self.opt.recover_literals {
+        // Recovering the whole cast would swallow a named operand.
+        if !self.opt.recover_literals
+            || node
+                .as_single()
+                .is_some_and(|s| self.source_constant_name(&s.subx).is_some())
+        {
             return None;
         }
         let ir = crate::lang::ir_recovered_literal(node, &self.policy)?;
@@ -1104,15 +1425,54 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         })
     }
 
+    fn source_constants(&self, root: &PrintTarget<'_, X>) -> Option<Rc<ConstantNames<X>>> {
+        let map = self.opt.map?;
+        if !self.opt.recover_literals || map.origins().is_empty() {
+            return None;
+        }
+        let body = match root {
+            PrintTarget::Block(b) => *b,
+            PrintTarget::Node(n) => n.as_array()?,
+        };
+        let constants = X::source_constants(body, map);
+        if constants.is_empty() {
+            return None;
+        }
+        Some(Rc::new(
+            constants
+                .into_iter()
+                .map(|(node, name)| (std::ptr::from_ref(node), name.clone()))
+                .collect(),
+        ))
+    }
+
+    fn source_constant_name(&self, node: &IR<X>) -> Option<&str> {
+        self.constants
+            .as_ref()?
+            .get(&std::ptr::from_ref(node))
+            .map(AsRef::as_ref)
+    }
+
+    fn source_constant(&self, node: &IR<X>) -> Option<String> {
+        Some(self.constant_reference(self.source_constant_name(node)?, node))
+    }
+
     /// Literal text with the sourcemap const name substituted when one is
     /// bound to that exact value. Shared by the inline path and the
     /// RET/ERR/AST statement arm so a const renders uniformly (`return MAX`,
     /// not `return 100` next to `let y = MAX`).
     fn const_substituted_text(&self, text: &str) -> String {
         if let Some(map) = self.opt.map
+            && !(X::REBUILDS_LOCALS && map.origin_tree_len().is_some())
             && let Some(name) = map.get_const_name(text)
         {
-            if !self.opt.is_const_printed(name) {
+            if !self.opt.is_const_printed(name)
+                && !self
+                    .opt
+                    .declarations
+                    .external_names
+                    .contains(&name.as_str())
+            {
                 self.opt.add_pending_const(name.clone(), text.to_owned());
             }
             return name.clone();
@@ -1123,8 +1483,12 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     /// Source nodes have a known binding even when two names have equal values.
     /// Format its initializer independently so the name cannot refer to itself.
     pub fn constant_reference(&self, name: &str, node: &IR<X>) -> String {
+        if self.opt.declarations.external_names.contains(&name) {
+            return escape_ident_name(name);
+        }
         let mut init = self.clone();
         init.opt.map = None;
+        init.constants = None;
         let value = init.print_inline(node);
         if !self.opt.recover_literals && self.opt.map.is_none() {
             return value;
@@ -1151,11 +1515,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             return substr;
         }
         let t = substr.trim();
-        maybe!(
-            t.starts_with('(') && t.ends_with(')'),
-            substr,
-            format!("({})", substr)
-        )
+        maybe!(Self::is_grouped(t), substr, format!("({})", substr))
     }
 
     fn needs_postfix_lhs_wrap(&self, node: &IR<X>) -> bool {
@@ -1197,7 +1557,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         let raw = arr.subs[3].as_bytecodes()?;
         let op = compound::item_compound_op(&raw.codes)?;
         let discard = arr.subs[4].as_leaf()?;
-        if discard.inst != Bytecode::POP || discard.hrtv {
+        if discard.inst != Bytecode::POP {
             return None;
         }
         Some((&*arr.subs[0], &*arr.subs[1], &*arr.subs[2], op))
@@ -1224,7 +1584,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
 
     fn wrap_printed_expr(s: String) -> String {
         let t = s.trim();
-        if t.starts_with('(') && t.ends_with(')') {
+        if Self::is_grouped(t) {
             s
         } else {
             format!("({})", t)
@@ -1236,7 +1596,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             return false;
         }
         let t = printed.trim();
-        if t.starts_with('(') && t.ends_with(')') {
+        if Self::is_grouped(t) {
             return false;
         }
         // View/ext `id:sel` calls would steal the ternary colon; nested `?:`
@@ -1286,11 +1646,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     self.needs_postfix_lhs_wrap(&*node.subx),
                     {
                         let t = substr.trim();
-                        maybe!(
-                            t.starts_with('(') && t.ends_with(')'),
-                            substr.clone(),
-                            format!("({})", substr)
-                        )
+                        maybe!(Self::is_grouped(t), substr.clone(), format!("({})", substr))
                     },
                     substr.clone()
                 );
@@ -1321,9 +1677,10 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             }
             PUT => {
                 let substr = self.print_inline(&*node.subx);
+                let local_type = node.subx.as_ext().and_then(PrintExtension::local_type);
                 let is_first = self.opt.mark_slot_put(node.para);
                 let target = maybe!(
-                    is_first,
+                    is_first || local_type.is_some(),
                     {
                         let prefix = maybe!(
                             self.opt
@@ -1349,7 +1706,11 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                     },
                     self.slot_name_display(node.para)
                 );
-                format!("{} = {}", target, substr)
+                if let Some(ty) = local_type {
+                    format!("{target}: {ty} = {substr}")
+                } else {
+                    format!("{target} = {substr}")
+                }
             }
             XOP => self.format_local_param(node, local_operand_param_parse),
             XLG => self.format_local_param(node, local_logic_param_parse),
@@ -1569,10 +1930,6 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     }
 
     fn print_descriptive(&self, node: &IR<X>) -> String {
-        // treat empty IR nodes as invisible placeholders
-        if node.as_empty().is_some() {
-            return String::new();
-        }
         if let Some(leaf) = node.as_leaf() {
             return self.format_leaf(leaf);
         }
@@ -1673,6 +2030,14 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             if let Some(map) = self.opt.map {
                 let mut prefix = String::new();
                 for (idx, info) in map.lib_entries() {
+                    if self
+                        .opt
+                        .declarations
+                        .external_names
+                        .contains(&info.name.as_str())
+                    {
+                        continue;
+                    }
                     let line = match &info.address {
                         Some(addr) => {
                             format!("lib {} = {}: {}\n", info.name, idx, addr.to_readable())
@@ -1689,9 +2054,17 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
             String::new()
         };
 
+        let mut root;
+        let formatter = if is_root_session && let Some(names) = self.source_constants(&node) {
+            root = self.clone();
+            root.constants = Some(names);
+            &root
+        } else {
+            self
+        };
         let res = match node {
-            PrintTarget::Block(arr) => self.format_array_block(arr).unwrap_or_default(),
-            PrintTarget::Node(n) => self.print_inner(n),
+            PrintTarget::Block(arr) => formatter.format_array_block(arr).unwrap_or_default(),
+            PrintTarget::Node(n) => formatter.print_inner(n),
         };
 
         // Emit source-map-derived `const ...` definitions only at file-level.
@@ -1705,7 +2078,19 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
                 let prefix = self.line_prefix();
                 for (name, value) in pending {
                     if self.opt.mark_const_printed(name.clone()) {
-                        defs.push_str(&format!("{}const {} = {}\n", prefix, name, value));
+                        // A declaration accepts one literal token. Keep a
+                        // second width in the annotation, as in
+                        // `const N: u8 = 2u16`, to retain both cast operations.
+                        if let Some((literal, ty)) = value.rsplit_once(" as ")
+                            && matches!(
+                                ty,
+                                "u8" | "u16" | "u32" | "u64" | "u128" | "bytes" | "address"
+                            )
+                        {
+                            defs.push_str(&format!("{prefix}const {name}: {ty} = {literal}\n"));
+                        } else {
+                            defs.push_str(&format!("{prefix}const {name} = {value}\n"));
+                        }
                     }
                 }
                 format!("{}{}{}", prelude, defs, res)
@@ -1720,10 +2105,12 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     }
 
     fn print_inner(&self, node: &IR<X>) -> String {
+        if let Some(name) = self.source_constant(node) {
+            return format!("{}{name}", self.line_prefix());
+        }
         match node {
-            IR::TopStackValue(_) => return format!("{}<stack value>", self.line_prefix()),
             IR::Ext(x) => return x.print_extension(self),
-            IR::Leave { depth, value } => {
+            IR::IRLEAVE { depth, value } => {
                 let prefix = self.line_prefix();
                 return match value {
                     Some(expr) => format!("{prefix}ir_leave({depth}, {})", self.print_inline(expr)),
@@ -1774,6 +2161,9 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     }
     /// Inline printing (equivalent to `print_sub_inline`).
     pub fn print_inline(&self, node: &IR<X>) -> String {
+        if let Some(name) = self.source_constant(node) {
+            return name;
+        }
         // Cast nodes need explicit render to keep `100u64`/`100 as u64` shape.
         // Returning only recovered literal text here would drop the type suffix/cast.
         if let Some(single) = node.as_single() {
@@ -1825,7 +2215,8 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         let inline = Self {
             opt,
             hosts: self.hosts,
-            marker: PhantomData,
+            constants: self.constants.clone(),
+            result_exit: self.result_exit,
             policy: self.policy.clone(),
         };
         // IMPORTANT: inline printing must never emit file-level prelude or const
@@ -1856,8 +2247,7 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
     }
 
     pub fn print_sub(&self, node: &IR<X>) -> String {
-        if node.subs() == 0 && !matches!(node, IR::Leave { .. } | IR::Ext(_) | IR::TopStackValue(_))
-        {
+        if node.subs() == 0 && !matches!(node, IR::IRLEAVE { .. } | IR::Ext(_)) {
             return self.print_descriptive(node);
         }
         let child = self.child();
@@ -1883,6 +2273,16 @@ impl<'a, X: PrintExtension> Formater<'a, X> {
         let inline_opt = self.with_tab(0);
         let mut subx = inline_opt.print_inline(&*dbl.subx);
         let mut suby = inline_opt.print_inline(&*dbl.suby);
+        // A runtime integer operation can be the only trace of a named
+        // constant. Reprinting two bare literals would fold them, or even
+        // reject a valid runtime fault (e.g. division by zero).
+        if self.can_bind_literals()
+            && OpTy::from_bytecode(dbl.inst).is_ok_and(OpTy::folds_uint_literals)
+            && let Some((base, casts)) = self.bare_uint(&dbl.subx)
+            && self.bare_uint(&dbl.suby).is_some()
+        {
+            subx = inline_opt.runtime_literal(base, &casts);
+        }
         let wrapx = dbl.subx.as_ext().is_some_and(PrintExtension::parenthesized);
         let wrapy = dbl.suby.as_ext().is_some_and(PrintExtension::parenthesized);
         let (clv, is_right_assoc) = match OpTy::from_bytecode(dbl.inst) {

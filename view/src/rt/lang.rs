@@ -117,6 +117,7 @@ keyword_define! {
     Release   : "release"
     Rv64im    : "rv64im"
     Account   : "account"
+    Revert    : "revert"
 
 }
 
@@ -209,6 +210,18 @@ operator_define! {
     AND       : "&&",     3
     OR        : "||",     2
     CAT       : "++",     10
+}
+
+impl OpTy {
+    /// A bare integer literal pair would be evaluated by the frontend.
+    /// Preserve an existing runtime operation when printing that pair.
+    pub const fn folds_uint_literals(self) -> bool {
+        use OpTy::*;
+        matches!(
+            self,
+            ADD | SUB | MUL | DIV | MOD | POW | BAND | BXOR | BOR | BSHL | BSHR
+        )
+    }
 }
 
 /********************************/

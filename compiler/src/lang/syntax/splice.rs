@@ -18,33 +18,18 @@
 
 use super::*;
 
-/// does this subtree terminate the spliced function on every path?
-/// True for a `return` marker (transparent value form or early form),
-/// for an if/else whose both branches terminate, and for a block/list whose
-/// last item terminates. Used by the sequence parsers as an extension of
-/// `is_strong_terminator` while a splice is active (a fully-returning
-/// if-else "expression" plays the role RET plays in an ordinary body).
-pub(super) fn splice_terminates(node: &FitIR) -> bool {
-    if node.as_splice_ret().is_some() {
-        return true;
-    }
-    let op: Bytecode = Bytecode::try_from_u8(node.bytecode()).expect("valid IR opcode");
-    match op {
-        Bytecode::IRIF | Bytecode::IRIFR => node
-            .as_triple()
-            .is_some_and(|ifn| splice_terminates(&*ifn.suby) && splice_terminates(&*ifn.subz)),
-        Bytecode::IRBLOCK | Bytecode::IRBLOCKR | Bytecode::IRLIST => node
-            .as_array()
-            .and_then(|arr| arr.subs.last())
-            .is_some_and(|last| splice_terminates(&**last)),
-        _ => false,
-    }
+/// Keep an argument in its final parameter slot before parsing the next
+/// argument. Report arity errors before a per-argument type mismatch.
+struct SpliceInput {
+    slot: u8,
+    value: Box<FitIR>,
+    ty: Ret<L1Ty>,
 }
 
 /// The shared mode identifies the return destination of all early exits.
 type SplicedBody = (
     Vec<Box<FitIR>>,
-    std::rc::Rc<std::cell::RefCell<crate::ir::SpliceExitCtx>>,
+    std::rc::Rc<std::cell::RefCell<draft::SpliceExitCtx>>,
 );
 
 impl Syntax {
@@ -71,57 +56,60 @@ impl Syntax {
             )));
         }
 
-        // Arguments are parsed in the caller's context (call-site scope).
-        let argvs = self.parse_value_container('(', ')', "call argv format error", policy)?;
         let params_len = self.unit_fns[idx].params.len();
-        if argvs.len() != params_len {
-            let name = self.unit_fns[idx].name.clone();
-            return Err(self.err_here(format!(
-                "unit function '{name}' declares {params_len} parameter(s) but is called \
-                 with {} argument(s)",
-                argvs.len()
-            )));
-        }
-
-        // Hygiene: every binding the callee body introduces (params, var/let/
-        // const/bind/lib declarations) is renamed to a fresh, deterministic
-        // name; free names of the body keep resolving against the unit scope
-        // only, so caller locals can never leak in.
-        let (fn_name, fn_params, fn_tokens, fn_spans, fn_file) = {
-            let f = &self.unit_fns[idx];
-            (
-                f.name.clone(),
-                f.params.clone(),
-                f.tokens.clone(),
-                f.spans.clone(),
-                f.file.clone(),
-            )
-        };
-        let binds = collect_bind_names(&fn_params, &fn_tokens);
-        let mut rename: HashMap<String, String> = HashMap::new();
-        // Names already taken anywhere visible (caller locals + unit scope +
-        // names created by earlier splices): the fresh names must avoid them.
-        let mut taken: HashSet<String> = self.symbols.keys().cloned().collect();
-        taken.extend(self.unit_scope.keys().cloned());
-        for orig in &binds {
-            let fresh = fresh_name(&mut self.hygiene, &fn_name, orig, &mut taken);
-            taken.insert(fresh.clone());
-            rename.insert(orig.clone(), fresh);
-        }
-        let body_tokens = rename_tokens(&fn_tokens, &rename);
-        let body_spans = fn_spans;
-
-        // the whole splice is one slot-allocation
-        // scope — exit rolls back the parameter slots, the body's top-level
-        // locals and the result slot together ("splice exit rolls back as a whole").
-        // It wraps the same allocator the hand-written `{ var p = a .. body }`
-        // twin uses (parse_group_block), so the golden law "spliced output ==
-        // hand-written monolith, byte for byte" holds automatically; a
-        // splice-side-only rollback would fork the bytes and is forbidden.
-        // Hygiene is untouched: `taken` guards names, the rollback moves slot
-        // indices (the callee's own `symbols` view is swapped back whole
-        // below).
+        // This is the same scope as in { var p = expr ... body }. Each
+        // argument sees the caller's names. An earlier parameter is live
+        // while later expressions allocate their own blocks or inlines.
         let spliced: Ret<SplicedBody> = self.with_block_scope(|s| {
+            let msg = "call argv format error";
+            s.cursor.expect_partition('(', msg)?;
+            let argvs = s.parse_opened_values(')', msg, policy, |s, i, start, value| {
+                // Syntax errors have already used their own token positions.
+                // Point a type mismatch at the supplied expression itself.
+                let end = s.cursor.pos();
+                s.cursor.set_pos(start);
+                let ty = s.splice_argument_type(&s.unit_fns[idx], i, &value);
+                s.cursor.set_pos(end);
+                let slot = s.alloc_temp_slot()?;
+                Ok(SpliceInput { slot, value, ty })
+            })?;
+            if argvs.len() != params_len {
+                let name = s.unit_fns[idx].name.clone();
+                return Err(s.err_here(format!(
+                    "unit function '{name}' declares {params_len} parameter(s) but is called \
+                     with {} argument(s)",
+                    argvs.len()
+                )));
+            }
+
+            // Hygiene: every binding the callee body introduces (params, var/let/
+            // const/bind/lib declarations) is renamed to a fresh, deterministic
+            // name; free names of the body keep resolving against the unit scope
+            // only, so caller locals can never leak in.
+            let (fn_name, fn_params, fn_tokens, fn_spans, fn_file) = {
+                let f = &s.unit_fns[idx];
+                (
+                    f.name.clone(),
+                    f.params.clone(),
+                    f.tokens.clone(),
+                    f.spans.clone(),
+                    f.file.clone(),
+                )
+            };
+            let binds = collect_bind_names(&fn_params, &fn_tokens);
+            let mut rename: HashMap<String, String> = HashMap::new();
+            // Names already taken anywhere visible (caller locals + unit scope +
+            // names created by earlier splices): the fresh names must avoid them.
+            let mut taken: HashSet<String> = s.symbols.keys().cloned().collect();
+            taken.extend(s.unit_scope.keys().cloned());
+            for orig in &binds {
+                let fresh = fresh_name(&mut s.hygiene, &fn_name, orig, &mut taken);
+                taken.insert(fresh.clone());
+                rename.insert(orig.clone(), fresh);
+            }
+            let body_tokens = rename_tokens(&fn_tokens, &rename);
+            let body_spans = fn_spans;
+
             // Splice state: unit-scope symbol view, callee body cursor + file.
             let saved_symbols = std::mem::replace(&mut s.symbols, s.unit_scope.clone());
             let saved_cursor =
@@ -134,7 +122,7 @@ impl Syntax {
             // fresh splice exit context for this block — statement-position
             // `return`s inside the body attach to it (degraded early returns).
             let splice_ctx =
-                std::rc::Rc::new(std::cell::RefCell::new(crate::ir::SpliceExitCtx::default()));
+                std::rc::Rc::new(std::cell::RefCell::new(draft::SpliceExitCtx::default()));
             let saved_splice_ctx = s.splice_ctx.replace(splice_ctx.clone());
             let splice_ret_l1 = s.unit_fns[idx]
                 .ret_container
@@ -143,97 +131,24 @@ impl Syntax {
             let saved_splice_ret = std::mem::replace(&mut s.splice_ret_container, splice_ret_l1);
 
             let result: Ret<Vec<Box<FitIR>>> = (|| {
-                // Parameter bindings: `var __fn_p_n = <arg>` — exactly the node a
-                // hand-written `var` statement produces (same slot allocator).
+                // Attach names only now, when the callee's environment is active.
                 let mut subs: Vec<Box<FitIR>> = Vec::with_capacity(argvs.len() + 1);
-                let fn_param_structs = s.unit_fns[idx].param_structs.clone();
-                let fn_param_containers = s.unit_fns[idx].param_containers.clone();
-                for (i, (pname, pty)) in fn_params.iter().enumerate() {
-                    let new_name = rename.get(pname).cloned().unwrap_or_else(|| pname.clone());
-                    let expected_shape = fn_param_structs.get(i).cloned().flatten();
-                    let expected_container = fn_param_containers.get(i).cloned().flatten();
-                    let arg_l1 = s.l1_of(&*argvs[i]);
-                    let mut pinned_container_l1: Option<crate::ir::L1Ty> = None;
-                    if let Some(ref shape) = expected_shape {
-                        let expected_schema = s.struct_schema(shape.name()).ok_or_else(|| {
-                            s.err_here(format!(
-                                "inline function '{}': parameter '{}' references unknown struct '{}'",
-                                fn_name,
-                                pname,
-                                shape.name()
-                            ))
-                        })?;
-                        let expected_l1 = shape.to_l1(expected_schema);
-                        if !arg_l1.exact_eq(&expected_l1) {
-                            return Err(s.err_here(format!(
-                                "inline function '{}': parameter '{}' expects {}, got {} \
-                                 (splice struct parameters require exact nominal and form match)",
-                                fn_name,
-                                pname,
-                                crate::lang::syntax::expr::l1_desc(&expected_l1),
-                                crate::lang::syntax::expr::l1_desc(&arg_l1),
-                            )));
-                        }
-                    } else if let Some(ref cshape) = expected_container {
-                        let expected_l1 = cshape
-                            .resolve_l1(|n| s.struct_schema(n))
-                            .ok_or_else(|| {
-                                s.err_here(format!(
-                                    "inline function '{}': parameter '{}' references unknown struct in `{}`",
-                                    fn_name,
-                                    pname,
-                                    cshape.desc()
-                                ))
-                            })?;
-                        s.check_container_assign(
-                            &expected_l1,
-                            argvs[i].as_ref(),
-                            &format!("inline function '{fn_name}': parameter '{pname}'"),
-                            false,
-                        )?;
-                        pinned_container_l1 = Some(expected_l1);
-                    } else if let Some(vt) = pty
-                        && !matches!(vt, ValueTy::Compo | ValueTy::Tuple)
-                    {
-                        // §3.4 / A5: splice scalar parameters require exact match `≡`
-                        // (e.g. `d2(1)` for `x: u64` -> error suggesting `1u64`;
-                        // Dynamic/Unknown -> error). Bare `list`/`map`/`tuple`
-                        // (`Compo`/`Tuple`) stay dynamic.
-                        let expected_l1 = crate::ir::L1Ty::Scalar(*vt);
-                        if !arg_l1.exact_eq(&expected_l1) {
-                            return Err(s.err_here(format!(
-                                "inline function '{}': parameter '{}' expects '{}', got '{}' \
-                                 (splice call requires exact type match; \
-                                 hint: use a typed literal like `1{}` or `as {}`)",
-                                fn_name,
-                                pname,
-                                vt.name(),
-                                crate::lang::syntax::expr::l1_desc(&arg_l1),
-                                vt.name(),
-                                vt.name(),
-                            )));
-                        }
+                for ((pname, _), arg) in fn_params.iter().zip(argvs) {
+                    let name = rename.get(pname).unwrap_or(pname).clone();
+                    let ty = arg.ty?;
+                    // The signature supplied the element type of a raw
+                    // container. Keep it on the generated parameter PUT,
+                    // since a replay has no access to this inline signature.
+                    let value = if ty.is_container() && !s.l1_of(&arg.value).exact_eq(&ty) {
+                        draft::boxed(Convert::local(arg.value, ty.clone()))
+                    } else {
+                        arg.value
+                    };
+                    s.name_reserved_slot(name, arg.slot, SlotKind::Var)?;
+                    if !matches!(ty, L1Ty::Unknown) {
+                        s.set_slot_ty(arg.slot, ty);
                     }
-                    let put =
-                        s.bind_slot_with_value(new_name.clone(), None, argvs[i].clone(), SlotKind::Var)?;
-                    // Pin the parameter slot's L1 type from the declared struct,
-                    // flat container shape, or scalar type (priority: struct ->
-                    // container -> scalar; bare Compo/Tuple stays Unknown).
-                    if let Some(SymbolEntry::Slot(slot)) = s.symbols.get(&new_name) {
-                        let slot = *slot;
-                        if let Some(ref shape) = expected_shape
-                            && let Some(schema) = s.struct_schema(shape.name())
-                        {
-                            s.slot_tys.insert(slot, shape.to_l1(schema));
-                        } else if let Some(cl1) = pinned_container_l1 {
-                            s.slot_tys.insert(slot, cl1);
-                        } else if let Some(vt) = pty
-                            && !matches!(vt, ValueTy::Compo | ValueTy::Tuple)
-                        {
-                            s.slot_tys.insert(slot, crate::ir::L1Ty::Scalar(*vt));
-                        }
-                    }
-                    subs.push(put);
+                    subs.push(push_single_p1(Bytecode::PUT, arg.slot, value));
                 }
                 let items = s.parse_spliced_body(policy)?;
                 subs.extend(items);
@@ -250,6 +165,7 @@ impl Syntax {
             s.splice_ret_container = saved_splice_ret;
 
             let subs = result?;
+            s.join_leaves(&subs, true);
             // Wrap like parse_group_block: keep the trailing value in expression
             // position, discard it in statement position.
             let keep = s.mode.expect_retval;
@@ -260,24 +176,18 @@ impl Syntax {
             if splice_ctx.borrow().early_count > 0 {
                 if !keep {
                     // Statement-position splice: void exit, no result slot.
-                    splice_ctx.borrow_mut().mode = crate::ir::SpliceRetMode::VoidExit;
-                } else if subs.last().is_some_and(|l| splice_terminates(&**l)) {
+                    splice_ctx.borrow_mut().mode = draft::SpliceRetMode::VoidExit;
+                } else if subs.last().is_some_and(|l| Exits::returns_from_splice(l)) {
                     // Body terminates on every path: omit the tail GET; the early
                     // returns keep the value on the stack and jump to the block
                     // end (their trailing POP sits after the jump and is skipped).
-                    splice_ctx.borrow_mut().mode = crate::ir::SpliceRetMode::StackExit;
+                    splice_ctx.borrow_mut().mode = draft::SpliceRetMode::StackExit;
                 } else {
-                    // Value-position splice with a fall-through path: allocate
-                    // the hygienic result slot `__<fn>_ret_<n>`, PUT the
-                    // fall-through tail value into it, end with `GET slot`.
-                    // The splice scope is still the innermost one, so this
-                    // binding rolls back with the splice exit.
-                    let mut ret_taken: HashSet<String> = s.symbols.keys().cloned().collect();
-                    ret_taken.extend(s.unit_scope.keys().cloned());
-                    let ret_name = fresh_name(&mut s.hygiene, &fn_name, "ret", &mut ret_taken);
-                    let slot = s.local_alloc;
-                    s.bind_slot(ret_name, slot, SlotKind::Var)?;
-                    splice_ctx.borrow_mut().mode = crate::ir::SpliceRetMode::SlotExit { slot };
+                    // Branches write the result before a common tail GET.
+                    // No first write can introduce a name visible to all uses.
+                    let slot = s.alloc_temp_slot()?;
+                    s.emit.source_map.suppress_slot(slot);
+                    splice_ctx.borrow_mut().mode = draft::SpliceRetMode::SlotExit { slot };
                 }
             }
             Ok((subs, splice_ctx))
@@ -288,13 +198,12 @@ impl Syntax {
         // position, discard it in statement position.
         let keep = self.mode.expect_retval;
         let inst = maybe!(keep, Bytecode::IRBLOCKR, Bytecode::IRBLOCK);
-        let body = crate::ir::boxed(crate::ir::IRNodeSpliceBody {
+        let body = draft::boxed(draft::IRNodeSpliceBody {
             span,
             subs,
             inst,
             ctx: splice_ctx,
             name: self.unit_fns[idx].name.clone(),
-            param_count: params_len,
         });
         // M2-core / L1 sideband (plan §3.4/splice track):
         // the callee's declared return struct or flat container types the
@@ -302,32 +211,81 @@ impl Syntax {
         if let Some(shape) = &self.unit_fns[idx].ret_struct
             && let Some(schema) = self.struct_schema(shape.name())
         {
-            let hrtv = body.hasretval();
-            return Ok(crate::ir::boxed(crate::ir::IRNodeTyped::new(
-                hrtv,
-                body,
-                shape.to_l1(schema),
-            )));
+            return Ok(draft::boxed(draft::Convert::new(body, shape.to_l1(schema))));
         }
         if let Some(cshape) = &self.unit_fns[idx].ret_container
             && let Some(ret_l1) = cshape.resolve_l1(|n| self.struct_schema(n))
         {
-            let hrtv = body.hasretval();
-            return Ok(crate::ir::boxed(crate::ir::IRNodeTyped::new(
-                hrtv, body, ret_l1,
-            )));
+            return Ok(draft::boxed(draft::Convert::new(body, ret_l1)));
         }
         if let Some(vt) = self.unit_fns[idx].ret_ty
             && !matches!(vt, ValueTy::Compo | ValueTy::Tuple)
         {
-            let hrtv = body.hasretval();
-            return Ok(crate::ir::boxed(crate::ir::IRNodeTyped::new(
-                hrtv,
+            return Ok(draft::boxed(draft::Convert::new(
                 body,
                 crate::ir::L1Ty::Scalar(vt),
             )));
         }
         Ok(body)
+    }
+
+    /// Check each argument while the slot types still describe its own
+    /// expression. A later argument can assign a different type to the
+    /// same caller slot. The result is captured at the original read.
+    fn splice_argument_type(&self, fun: &SpliceFn, i: usize, value: &FitIR) -> Ret<L1Ty> {
+        let Some((pname, pty)) = fun.params.get(i) else {
+            return Ok(L1Ty::Unknown); // diagnosed by the arity check
+        };
+        let fn_name = &fun.name;
+        let actual = self.l1_of(value);
+        if let Some(shape) = fun.param_structs.get(i).and_then(Option::as_ref) {
+            let schema = self.struct_schema(shape.name()).ok_or_else(|| {
+                self.err_here(format!(
+                    "inline function '{fn_name}': parameter '{pname}' references unknown struct '{}'",
+                    shape.name()
+                ))
+            })?;
+            let expected = shape.to_l1(schema);
+            if !actual.exact_eq(&expected) {
+                return Err(self.err_here(format!(
+                    "inline function '{fn_name}': parameter '{pname}' expects {}, got {} \
+                     (splice struct parameters require exact nominal and form match)",
+                    expr::l1_desc(&expected),
+                    expr::l1_desc(&actual),
+                )));
+            }
+            return Ok(expected);
+        }
+        if let Some(shape) = fun.param_containers.get(i).and_then(Option::as_ref) {
+            let expected = shape.resolve_l1(|n| self.struct_schema(n)).ok_or_else(|| {
+                self.err_here(format!(
+                    "inline function '{fn_name}': parameter '{pname}' references unknown struct in `{}`",
+                    shape.desc()
+                ))
+            })?;
+            self.check_container_assign(
+                &expected,
+                value,
+                &format!("inline function '{fn_name}': parameter '{pname}'"),
+                false,
+            )?;
+            return Ok(expected);
+        }
+        if let Some(vt) = pty
+            && !matches!(vt, ValueTy::Compo | ValueTy::Tuple)
+            && !actual.exact_eq(&L1Ty::Scalar(*vt))
+        {
+            return Err(self.err_here(format!(
+                "inline function '{fn_name}': parameter '{pname}' expects '{}', got '{}' \
+                 (splice call requires exact type match; \
+                 hint: use a typed literal like `1{}` or `as {}`)",
+                vt.name(),
+                expr::l1_desc(&actual),
+                vt.name(),
+                vt.name(),
+            )));
+        }
+        Ok(actual)
     }
 
     /// Parse a spliced body's top-level statement sequence (splice
@@ -336,8 +294,8 @@ impl Syntax {
     ///   (followed only by optional redundant `end`s — anything else is
     ///   unreachable code, same as the main language);
     /// - a tail `end` is the natural fall-through (dropped);
-    /// - nested-block `return`/`end` never reach here (parse_item rejects
-    ///   them while a splice is active);
+    /// - parse_item turns nested returns into inline exits and rejects
+    ///   nested `end` statements;
     /// - other statements parse exactly like a block's statement sequence,
     ///   including the terminal-statement (unreachable code) rules.
     fn parse_spliced_body(&mut self, policy: &chain_policy::ChainPolicy) -> Ret<Vec<Box<FitIR>>> {
@@ -351,10 +309,10 @@ impl Syntax {
                     break;
                 }
                 match s.cursor.peek() {
-                    Some(Token::Keyword(KwTy::Return)) if !terminated => {
-                        s.cursor.next()?;
-                        let value = s.parse_required_item(policy)?;
-                        if !value.hasretval() {
+                    Some(Token::Keyword(KwTy::Return | KwTy::Revert)) if !terminated => {
+                        let revert = matches!(s.cursor.next()?, Token::Keyword(KwTy::Revert));
+                        let value = s.parse_return_value(policy, revert)?;
+                        if !value.return_value() {
                             return fail!(
                                 "return arguments must be expressions with return values"
                             );
@@ -401,17 +359,14 @@ impl Syntax {
                     return Err(s.err_here("unreachable code after terminal statement"));
                 }
                 let Some(item) = s.parse_item(policy)? else {
-                    break;
+                    continue;
                 };
-                terminated =
-                    Self::is_strong_terminator(&*item) || super::splice::splice_terminates(&*item);
-                if item.as_empty().is_none() {
-                    items.push(item);
-                }
+                terminated = Exits::terminates(&item);
+                items.push(item);
             }
             if keep_retval {
                 match items.last() {
-                    Some(last) if last.hasretval() => {}
+                    Some(last) if last.return_value() => {}
                     Some(_) => {
                         return Err(s.err_here("block expression must return a value"));
                     }
@@ -444,8 +399,11 @@ fn fresh_name(counter: &mut usize, fname: &str, orig: &str, taken: &mut HashSet<
 /// the names of `var`/`let`/`const`/`bind`/`lib` statements and `param { .. }`
 /// blocks. `$`-prefixed names (macro params, explicit slot aliases) are left
 /// alone — they are not hygiene-renamable.
-fn collect_bind_names(params: &[(String, Option<ValueTy>)], tokens: &[Token]) -> HashSet<String> {
-    let mut names: HashSet<String> = params
+fn collect_bind_names(
+    params: &[(String, Option<ValueTy>)],
+    tokens: &[Token],
+) -> std::collections::BTreeSet<String> {
+    let mut names: std::collections::BTreeSet<String> = params
         .iter()
         .map(|(n, _)| n.clone())
         .filter(|n| !start_with_char(n, '$'))

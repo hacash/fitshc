@@ -1,26 +1,30 @@
 use field::Address as FieldAddress;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
+use std::rc::Rc;
 use sys::*;
 
-use crate::ir::*;
+use crate::ir::draft::{self, *};
 use crate::rt::*;
 
 mod act_width_lint;
 mod call;
+mod checkpoint;
 mod container;
 mod context;
 mod cursor;
+mod exits;
 mod expr;
 pub(crate) mod splice;
 mod stmt;
 
 use cursor::Cursor;
+use exits::Exits;
 
 #[derive(Clone)]
 enum SymbolEntry {
-    Slot(u8),
-    Bind(Box<FitIR>),
+    Slot(Rc<SlotState>),
+    Bind(Rc<BindExpr>),
     Const(Box<FitIR>),
     /// A unit-scope function — a plain `function` of
     /// the compilation unit or a `function inline` helper. Calling the bare
@@ -80,9 +84,22 @@ pub struct SpliceFn {
     pub file: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+// A slot number is reusable. Only the exact declaration captured by
+// a bind may be read or written when the template expands.
 struct SlotState {
+    idx: u8,
     mutable: bool,
+}
+
+type LibBindings = HashMap<String, (u8, Option<FieldAddress>)>;
+
+enum BindExpr {
+    Closed(Box<FitIR>),
+    Template {
+        cursor: Cursor,
+        symbols: HashMap<String, SymbolEntry>,
+        libs: LibBindings,
+    },
 }
 
 /// one block scope of the slot allocator. Entered
@@ -90,9 +107,12 @@ struct SlotState {
 /// `local_alloc` watermark captured here is restored on exit so sibling
 /// blocks reuse the same slot segment (Lua freereg). `bound` lists the slot
 /// bindings made while this scope was innermost — they die with the block.
+#[derive(Clone)]
 struct ScopeMark {
     local_alloc: u8,
     bound: Vec<(String, u8)>,
+    /// Types on explicit exits targeting this block, before any skipped tail.
+    leaves: Option<HashMap<u8, L1Ty>>,
 }
 
 /// DEF-h11-1 (hard-b5): the recursive-descent parser has no stack budget of
@@ -116,10 +136,8 @@ struct ParserMode {
     // While parsing the true branch of `cond ? yes : no`, `identifier :`
     // is the ternary colon — not a `Lib:foo` view call.
     ternary_true_branch: bool,
-    // while a spliced function body is being parsed, `return`/`end`
-    // inside any nested block is rejected (they are frame terminators and a
-    // splice has no frame of its own); the splicer's top-level loop handles
-    // the tail `return`/`end` itself, before parse_item sees them.
+    // Nested returns belong to the active inline body. A nested END
+    // would terminate the caller's frame and is rejected.
     in_splice: bool,
     // DEF-h11-1: current recursive-descent nesting depth, incremented per
     // `parse_item` entry and restored on exit (see `MAX_PARSE_DEPTH`).
@@ -127,8 +145,8 @@ struct ParserMode {
 }
 
 #[derive(Default)]
-pub(crate) struct ParserEmit {
-    pub(crate) irnode: IRNodeArray,
+pub(crate) struct ParserEmit<Body = crate::ir::IRNodeArray> {
+    pub(crate) irnode: Body,
     pub(crate) source_map: SourceMap,
     pub(crate) references: crate::ir::C9BodyRecord,
     /// Body-level diagnostics that do not abort compilation (T4: calling a
@@ -348,9 +366,9 @@ pub struct Syntax {
     /// source-file name for `{file}:{line}:{col}` prefixes.
     source_file: Option<String>,
     symbols: HashMap<String, SymbolEntry>,
-    slots: HashMap<u8, SlotState>,
+    slots: HashMap<u8, Rc<SlotState>>,
     slot_used: HashSet<u8>,
-    libs: HashMap<String, (u8, Option<FieldAddress>)>,
+    libs: LibBindings,
     /// allocation cursor — the next auto-assigned local slot index.
     /// Rolled back to the enclosing scope's watermark on block exit.
     local_alloc: u8,
@@ -363,7 +381,7 @@ pub struct Syntax {
     /// level — bindings made there never roll back.
     scopes: Vec<ScopeMark>,
     mode: ParserMode,
-    emit: ParserEmit,
+    emit: ParserEmit<IRNodeArray>,
     injected: ParserInjected,
     /// the unit's spliceable functions, injected by the
     /// driver. Bare-name calls resolving here are spliced.
@@ -381,7 +399,7 @@ pub struct Syntax {
     /// block currently being parsed (pushed by `splice_unit_fn`); a
     /// statement-position `return` anywhere in the body attaches to it and
     /// degrades to an early return through its patch list.
-    splice_ctx: Option<std::rc::Rc<std::cell::RefCell<crate::ir::SpliceExitCtx>>>,
+    splice_ctx: Option<std::rc::Rc<std::cell::RefCell<draft::SpliceExitCtx>>>,
     assert_mode: AssertMode,
     /// Size switch: rewrite `require <code>, cond` to `assert cond` in the
     /// compiled artifact (drops the error-code immediate). Default off.
@@ -545,8 +563,13 @@ impl Syntax {
             .map(|(name, _)| name.as_str())
     }
 
-    pub fn with_consts(mut self, consts: Vec<(String, Box<FitIR>)>) -> Self {
-        self.injected.ext_consts = Some(consts);
+    pub fn with_consts(mut self, consts: Vec<(String, Box<crate::ir::FitIR>)>) -> Self {
+        self.injected.ext_consts = Some(
+            consts
+                .into_iter()
+                .map(|(name, value)| (name, draft::from_fit(value)))
+                .collect(),
+        );
         self
     }
 
@@ -679,8 +702,7 @@ impl Syntax {
     /// Reserve one anonymous local slot for compiler-generated temporaries
     /// (struct decode walks, varlen rebuilds). The frame high-water law
     /// mirrors `bind_slot`: the cursor bumps and `local_max` never shrinks;
-    /// temporaries are not block-scoped (a fragment needs its slot for its
-    /// whole enclosing statement).
+    /// the slot stays live until its owning block is closed.
     pub(super) fn alloc_temp_slot(&mut self) -> Ret<u8> {
         let idx = self.local_alloc;
         if idx == u8::MAX {
@@ -690,7 +712,7 @@ impl Syntax {
         if self.local_alloc > self.local_max {
             self.local_max = self.local_alloc;
         }
-        self.slot_used.insert(idx);
+        self.reserve_slot(idx)?;
         Ok(idx)
     }
 
@@ -712,7 +734,10 @@ impl Syntax {
         self.cond_block_ctx
     }
 
-    pub fn parse(self, policy: &chain_policy::ChainPolicy) -> Ret<(IRNodeArray, SourceMap)> {
+    pub fn parse(
+        self,
+        policy: &chain_policy::ChainPolicy,
+    ) -> Ret<(crate::ir::IRNodeArray, SourceMap)> {
         self.parse_with_warnings(policy)
             .map(|(irnodes, smap, _)| (irnodes, smap))
     }
@@ -723,7 +748,7 @@ impl Syntax {
     pub fn parse_with_warnings(
         self,
         policy: &chain_policy::ChainPolicy,
-    ) -> Ret<(IRNodeArray, SourceMap, Vec<String>)> {
+    ) -> Ret<(crate::ir::IRNodeArray, SourceMap, Vec<String>)> {
         let body = self.parse_body(policy)?;
         Ok((body.irnode, body.source_map, body.warnings))
     }
@@ -731,7 +756,6 @@ impl Syntax {
     /// Return all state that belongs to this parse, including references
     /// consumed as instruction immediates before the FitIR tree was complete.
     pub(crate) fn parse_body(mut self, policy: &chain_policy::ChainPolicy) -> Ret<ParserEmit> {
-        self.emit.irnode.push(push_empty());
         self.install_injected_libs(policy)?;
         self.install_injected_consts()?;
         self.install_unit_fns()?;
@@ -740,7 +764,19 @@ impl Syntax {
         let subs = self.parse_top_level_items(policy)?;
         self.emit.irnode.subs.extend(subs);
         self.finalize_alloc()?;
-        Ok(self.emit)
+        let ParserEmit {
+            irnode,
+            mut source_map,
+            mut references,
+            warnings,
+        } = self.emit;
+        let irnode = crate::ir::finalize_body(irnode, &mut source_map, &mut references)?;
+        Ok(ParserEmit {
+            irnode,
+            source_map,
+            references,
+            warnings,
+        })
     }
 
     fn install_injected_libs(&mut self, policy: &chain_policy::ChainPolicy) -> Rerr {
@@ -859,17 +895,17 @@ impl Syntax {
         if self.local_max == 0 {
             return Ok(());
         }
-        let alloc = crate::ir::boxed(IRNodeParam1 {
-            hrtv: false,
+        let alloc = draft::boxed(IRNodeParam1 {
             inst: ALLOC,
             para: self.local_max,
             text: s!(""),
         });
         let subs = &mut self.emit.irnode.subs;
-        if subs.len() > 1 && subs[1].bytecode() == ALLOC as u8 {
-            subs[1] = alloc;
-        } else {
+        if subs.first().is_some_and(|n| n.bytecode() == ALLOC as u8) {
+            self.emit.references.record_erased(&subs[0]);
             subs[0] = alloc;
+        } else {
+            subs.insert(0, alloc);
         }
         Ok(())
     }
@@ -884,6 +920,7 @@ impl Syntax {
         self.scopes.push(ScopeMark {
             local_alloc: self.local_alloc,
             bound: Vec::new(),
+            leaves: None,
         });
         let res = f(self);
         // Pop unconditionally (success and failure alike). An empty stack
@@ -902,11 +939,16 @@ impl Syntax {
     /// body's bindings whose `symbols` map was swapped back whole) is never
     /// removed from the caller's namespace.
     fn rollback_scope(&mut self, mark: &ScopeMark) {
+        // All anonymous slots in this segment were acquired after the mark.
+        // Explicitly numbered declarations can also fill holes below it.
+        for idx in mark.local_alloc..self.local_alloc {
+            self.slot_used.remove(&idx);
+        }
         self.local_alloc = mark.local_alloc;
         for (name, idx) in &mark.bound {
             if matches!(
                 self.symbols.get(name),
-                Some(SymbolEntry::Slot(i)) if i == idx
+                Some(SymbolEntry::Slot(slot)) if slot.idx == *idx
             ) {
                 self.symbols.remove(name);
             }

@@ -1,11 +1,7 @@
-//! argv ABI — single module for pack / unpack / burn nodes.
-//!
-//! The submit-time burn-in prologue, the view hook's argv packing, and the
-//! hook-table's `unpack_argv` share one Value↔bytecode law .
+//! Pack and unpack values at the maincall and view boundaries.
 
-use crate::vm::FitOps;
 use crate::vm::ir as vir;
-use crate::vm::{Bytecode, FitIR, Value};
+use crate::vm::{Bytecode, FitIR, Value, ValueTy};
 use sys::{Ret, errf};
 
 /// Unpack a hook/maincall argv Value into a flat argument list
@@ -18,7 +14,16 @@ pub fn unpack_argv(param: Value) -> Vec<Value> {
     }
 }
 
-/// Emit IR nodes for one runtime Value (the burn / view pack path).
+/// A PACK tail and its count belong to the same expression as the values
+/// they consume. A nested collection contributes exactly one such value.
+fn packed(mut items: Vec<Box<FitIR>>, op: Bytecode) -> Ret<Box<FitIR>> {
+    items.push(vir::push_num(items.len() as u128));
+    items.push(vir::push_inst(op));
+    Ok(vir::IRNodeArray::from_vec(items, Bytecode::IRLISTR)?.try_boxed()?)
+}
+
+/// Build one literal expression. Integer literals use their natural width.
+/// Use `push_argument` at an ABI boundary to preserve the runtime type.
 pub fn value_ir_nodes(v: &Value, out: &mut Vec<Box<FitIR>>) -> Ret<()> {
     match v {
         Value::Nil => out.push(vir::push_nil()),
@@ -35,32 +40,36 @@ pub fn value_ir_nodes(v: &Value, out: &mut Vec<Box<FitIR>>) -> Ret<()> {
         Value::Bytes(b) => out.push(vir::push_bytes(b)?),
         Value::Address(a) => out.push(vir::push_addr(*a)),
         Value::Tuple(t) => {
-            for item in t.to_vec() {
-                value_ir_nodes(&item, out)?;
+            let mut items = Vec::with_capacity(t.len() + 2);
+            for item in t.as_slice() {
+                push_argument(item, None, &mut items)?;
             }
-            out.push(vir::push_num(t.len() as u128));
-            out.push(vir::push_inst(Bytecode::PACKTUPLE));
+            out.push(packed(items, Bytecode::PACKTUPLE)?);
         }
         Value::Compo(c) if c.is_list() => {
             let list = c.with_list(|items| Ok(items.clone()))?;
             if list.is_empty() {
                 out.push(vir::push_inst(Bytecode::NEWLIST));
             } else {
+                let mut items = Vec::with_capacity(list.len() + 2);
                 for item in list.iter() {
-                    value_ir_nodes(item, out)?;
+                    push_argument(item, None, &mut items)?;
                 }
-                out.push(vir::push_num(list.len() as u128));
-                out.push(vir::push_inst(Bytecode::PACKLIST));
+                out.push(packed(items, Bytecode::PACKLIST)?);
             }
         }
         Value::Compo(c) if c.is_map() => {
             let map = c.with_map(|items| Ok(items.clone()))?;
-            for (k, val) in map.iter() {
-                value_ir_nodes(&Value::Bytes(k.clone()), out)?;
-                value_ir_nodes(val, out)?;
+            if map.is_empty() {
+                out.push(vir::push_inst(Bytecode::NEWMAP));
+            } else {
+                let mut items = Vec::with_capacity(map.len() * 2 + 2);
+                for (k, val) in map.iter() {
+                    items.push(vir::push_bytes(k)?);
+                    push_argument(val, None, &mut items)?;
+                }
+                out.push(packed(items, Bytecode::PACKMAP)?);
             }
-            out.push(vir::push_num((map.len() * 2) as u128));
-            out.push(vir::push_inst(Bytecode::PACKMAP));
         }
         Value::Handle(..) => {
             return Err(errf!("cannot burn a handle value into a maincall payload"));
@@ -70,9 +79,20 @@ pub fn value_ir_nodes(v: &Value, out: &mut Vec<Box<FitIR>>) -> Ret<()> {
     Ok(())
 }
 
-fn emit_declared_cast(out: &mut Vec<Box<FitIR>>, ty: crate::vm::ValueTy) {
-    use crate::vm::ValueTy::*;
-    let Some(last) = out.pop() else { return };
+fn push_argument(v: &Value, declared: Option<ValueTy>, out: &mut Vec<Box<FitIR>>) -> Ret<()> {
+    use ValueTy::*;
+    value_ir_nodes(v, out)?;
+    // Preserve a maincall's declared cast. Without a declaration the width
+    // of the original value is still observable via CBYTES.
+    let ty = match (declared, v) {
+        (Some(ty), _) => ty,
+        (None, Value::U16(n)) if u8::try_from(*n).is_ok() => U16,
+        (None, Value::U32(n)) if u16::try_from(*n).is_ok() => U32,
+        (None, Value::U64(n)) if u32::try_from(*n).is_ok() => U64,
+        (None, Value::U128(n)) if u64::try_from(*n).is_ok() => U128,
+        _ => return Ok(()),
+    };
+    let last = out.pop().expect("one literal per argument");
     let casted = match ty {
         U8 => vir::push_single(Bytecode::CU8, last),
         U16 => vir::push_single(Bytecode::CU16, last),
@@ -80,43 +100,32 @@ fn emit_declared_cast(out: &mut Vec<Box<FitIR>>, ty: crate::vm::ValueTy) {
         U64 => vir::push_single(Bytecode::CU64, last),
         U128 => vir::push_single(Bytecode::CU128, last),
         Bytes => vir::push_single(Bytecode::CBYTES, last),
-        Address => {
-            vir::push_single_p1_hr(true, Bytecode::CTO, crate::vm::ValueTy::Address as u8, last)
-        }
+        Address => vir::push_single_p1(Bytecode::CTO, crate::vm::ValueTy::Address as u8, last),
         _ => last,
     };
     out.push(casted);
+    Ok(())
 }
 
 pub fn codegen_nodes(nodes: &[Box<FitIR>]) -> Ret<Vec<u8>> {
     let mut buf = Vec::new();
     for n in nodes {
-        n.codegen_into(&mut buf)?;
+        buf.extend(vir::codegen(&vir::lower(n)?)?);
     }
     Ok(buf)
 }
 
-/// The submit-time burn-in prologue : packed argv as a bytecode prefix.
-pub fn burn_prologue(args: &[Value], params: &[(String, crate::vm::ValueTy)]) -> Ret<Vec<u8>> {
-    let mut nodes: Vec<Box<FitIR>> = Vec::new();
+/// Emit the argv prefix shared by maincall and view. Only maincall has
+/// declared parameter widths to apply before packing.
+pub fn burn_prologue(args: &[Value], params: &[(String, ValueTy)]) -> Ret<Vec<u8>> {
+    let mut nodes = Vec::with_capacity(args.len() + 2);
+    for (i, a) in args.iter().enumerate() {
+        push_argument(a, params.get(i).map(|(_, ty)| *ty), &mut nodes)?;
+    }
     match args.len() {
         0 => nodes.push(vir::push_nil()),
-        1 => {
-            value_ir_nodes(&args[0], &mut nodes)?;
-            if let Some((_, ty)) = params.first() {
-                emit_declared_cast(&mut nodes, *ty);
-            }
-        }
-        n => {
-            for (i, a) in args.iter().enumerate() {
-                value_ir_nodes(a, &mut nodes)?;
-                if let Some((_, ty)) = params.get(i) {
-                    emit_declared_cast(&mut nodes, *ty);
-                }
-            }
-            nodes.push(vir::push_num(n as u128));
-            nodes.push(vir::push_inst(Bytecode::PACKTUPLE));
-        }
+        1 => {}
+        _ => nodes = vec![packed(nodes, Bytecode::PACKTUPLE)?],
     }
     codegen_nodes(&nodes)
 }

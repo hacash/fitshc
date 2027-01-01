@@ -28,10 +28,10 @@ fn unwrap_parens(mut node: &FitIR) -> &FitIR {
 
 fn as_raw_container_lit(node: &FitIR) -> Option<RawContainerLit<'_>> {
     let inner = unwrap_parens(node);
-    // An `IRNodeTyped` wrapper carries an already-typed value (e.g. `ref Point`
+    // An `Convert` wrapper carries an already-typed value (e.g. `ref Point`
     // construction, `clone(l)`, `as list<T>`) — never treat it as an untyped
     // container literal.
-    if inner.as_typed().is_some() {
+    if inner.as_convert().is_some() || inner.as_construct().is_some() {
         return None;
     }
     if let Some(leaf) = inner.as_leaf() {
@@ -42,7 +42,7 @@ fn as_raw_container_lit(node: &FitIR) -> Option<RawContainerLit<'_>> {
         };
     }
     if let Some(arr) = inner.as_array()
-        && arr.inst == Bytecode::IRLIST
+        && arr.inst == Bytecode::IRLISTR
         && arr.subs.len() >= 2
         && let Some(pack) = arr.subs.last().unwrap().as_leaf()
     {

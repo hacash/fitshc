@@ -77,12 +77,12 @@ pub use compile_body::{BodyStats, CompiledCode, compile_body, runtime_bytecode_s
 #[cfg(feature = "deploy-action")]
 pub use compiler::deploy_for;
 pub use compiler::{
-    FlavorCompile, LoadedCompile, check_deployment, compile, compile_for, compile_only_fn_at,
-    compile_with_names, compile_with_rv64im, compile_with_rv64im_and_tests_at,
+    FlavorCompile, InspectedFunction, LoadedCompile, check_deployment, compile, compile_for,
+    compile_only_fn_at, compile_with_names, compile_with_rv64im, compile_with_rv64im_and_tests_at,
     compile_with_rv64im_and_warnings, compile_with_rv64im_and_warnings_at,
     compile_with_rv64im_flavor_at, compile_with_rv64im_flavor_at_opts,
     compile_with_rv64im_flavor_loaded, compile_with_rv64im_flavor_loaded_template,
-    compile_with_warnings,
+    compile_with_warnings, inspect_only_fn_at,
 };
 pub use debug_flavor::{Flavor, FlavorInfo};
 pub use debug_section::{DebugSection, IncludeRef, TopLevelTests};

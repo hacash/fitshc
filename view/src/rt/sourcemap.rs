@@ -32,11 +32,46 @@ pub struct LibInfo {
     pub address: Option<Address>,
 }
 
+/// Compiler provenance. Unlike display labels, these entries are only
+/// meaningful with the exact in-memory tree which produced them. They are
+/// never serialized to or accepted from the SDK's display-map JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Constant(std::sync::Arc<str>),
+    Immediate {
+        name: std::sync::Arc<str>,
+        argument: u8,
+    },
+    Assertion(TokenSpan),
+    Inline(String),
+    Field {
+        offset: u16,
+        width: u16,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceOrigin {
+    /// Occurrence in semantic preorder. The implicit body root is zero.
+    pub node: usize,
+    pub source: Origin,
+    pub span: Option<TokenSpan>,
+    /// Exact value chain for a named constant, or consuming opcode and
+    /// operands for an immediate. Checked before attaching any region.
+    pub expected: Box<[u8]>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SourceMap {
+    origins: Vec<SourceOrigin>,
+    origin_tree_len: Option<usize>,
     libs: HashMap<u8, LibInfo>,
     funcs: HashMap<FnSign, String>,
+    // Compile-time declarations used only to disambiguate packed call data.
+    // The portable display map cannot provide or override this evidence.
+    single_arg_targets: HashMap<FnSign, Vec<CallTarget>>,
     slots: HashMap<u8, String>,
+    reused_slots: HashSet<u8>,
     params: Vec<String>,
     param_prelude_count: Option<u8>,
     lets: HashSet<u8>,
@@ -46,6 +81,22 @@ pub struct SourceMap {
 }
 
 impl SourceMap {
+    /// Sparse semantic occurrences. Multiple immediates may share a node.
+    pub fn origins(&self) -> &[SourceOrigin] {
+        &self.origins
+    }
+
+    pub fn origin_tree_len(&self) -> Option<usize> {
+        self.origin_tree_len
+    }
+
+    /// Install the trace from a completed compiler pass as a whole. A
+    /// transformed tree must get a new trace, even if its length is unchanged.
+    pub fn set_origins(&mut self, tree_len: usize, origins: Vec<SourceOrigin>) {
+        self.origin_tree_len = Some(tree_len);
+        self.origins = origins;
+    }
+
     /// Keep only function labels for security-sensitive review output. Slot names,
     /// declaration classes, parameters, library aliases, and constants can all
     /// change the apparent structure or values of ordinary decompilation.
@@ -157,9 +208,52 @@ impl SourceMap {
         Ok(())
     }
 
+    /// Remember a checked single-parameter declaration. A source call with
+    /// one argument by itself is insufficient evidence for other calls.
+    pub fn register_single_arg(&mut self, call: CallSpec) {
+        if let CallSpec::Invoke {
+            selector, target, ..
+        } = call
+        {
+            let targets = self.single_arg_targets.entry(selector).or_default();
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+
+    pub(crate) fn has_single_arg(&self, call: CallSpec) -> bool {
+        match call {
+            CallSpec::Invoke {
+                selector, target, ..
+            } => self
+                .single_arg_targets
+                .get(&selector)
+                .is_some_and(|targets| targets.contains(&target)),
+            CallSpec::Splice { .. } => false,
+        }
+    }
+
+    /// A number reused across scopes, declared without an initializer,
+    /// or written on several inline exits has no single printable PUT
+    /// that can declare the name for all of its uses.
+    pub fn suppress_slot(&mut self, slot: u8) {
+        self.reused_slots.insert(slot);
+        self.slots.remove(&slot);
+        self.vars.remove(&slot);
+        self.lets.remove(&slot);
+    }
+
     /// Register a local slot name for decompilation. Slots start pessimistically as `let` and
     /// are promoted to `var` only when `mark_slot_mutated` is observed during parsing.
     pub fn register_slot(&mut self, slot: u8, name: String) -> Rerr {
+        // A slot label describes the whole function. Reusing the slot for a
+        // second declaration invalidates both its name and its mutability,
+        // even when two independent scopes happen to choose the same name.
+        if self.reused_slots.contains(&slot) || self.slots.contains_key(&slot) {
+            self.suppress_slot(slot);
+            return Ok(());
+        }
         self.slots.insert(slot, name);
         self.vars.remove(&slot);
         self.lets.insert(slot);
@@ -178,6 +272,18 @@ impl SourceMap {
 
     pub fn get_const_value(&self, name: &str) -> Option<&String> {
         self.const_name_to_val.get(name)
+    }
+
+    pub(crate) fn contains_name(&self, name: &str) -> bool {
+        self.const_name_to_val.contains_key(name)
+            || self.slots.values().any(|n| n == name)
+            || self.params.iter().any(|n| n == name)
+            || self.libs.values().any(|lib| lib.name == name)
+            || self.funcs.values().any(|n| n == name)
+            || self.origins.iter().any(|origin| {
+                matches!(&origin.source,
+                    Origin::Constant(n) | Origin::Immediate {name: n, ..} if n.as_ref() == name)
+            })
     }
 
     pub fn register_param_names(&mut self, names: Vec<String>) -> Rerr {
@@ -225,7 +331,7 @@ impl SourceMap {
     }
 
     pub fn mark_slot_mutated(&mut self, slot: u8) {
-        if self.vars.contains(&slot) {
+        if self.reused_slots.contains(&slot) || self.vars.contains(&slot) {
             return;
         }
         self.lets.remove(&slot);

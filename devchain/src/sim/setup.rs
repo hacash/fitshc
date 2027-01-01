@@ -551,7 +551,7 @@ pub(super) fn write_setup_balance(
             .collect::<Ret<Vec<_>>>()?;
         balance = write_diamond_holdings(&mut state, addr, &names, balance)?;
     }
-    state.balance_set(addr, &balance.checked()?);
+    state.balance_set(addr, &balance.checked()?)?;
     Ok(())
 }
 

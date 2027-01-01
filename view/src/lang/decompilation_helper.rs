@@ -38,25 +38,43 @@ impl<'a> DecompilationHelper<'a> {
         arr: &IRNodeArray<X>,
     ) -> (usize, Option<String>) {
         use Bytecode::*;
-        // Skip leading empty placeholders (they serialize to nothing but may exist in the IR array to reserve positions for later ALLOC injection).
-        let mut first_real_idx: usize = 0;
-        while first_real_idx < arr.subs.len() && arr.subs[first_real_idx].as_empty().is_some() {
-            first_real_idx += 1;
-        }
-
-        // Locate alloc index if present (alloc could be at first_real_idx or first_real_idx+1 due to placeholder insertion patterns).
-        let mut alloc_index: Option<usize> = None;
-        for (i, s) in arr.subs.iter().enumerate().skip(first_real_idx).take(2) {
-            if s.bytecode() == ALLOC as u8 {
-                alloc_index = Some(i);
-                break;
+        if let Some(params) = self.opt.declarations.parameters {
+            // The explicitly supplied signature owns exactly one operation,
+            // after any frame allocation. A display label cannot select
+            // this path or cause an unrelated operation to be discarded.
+            let frame = arr
+                .subs
+                .first()
+                .and_then(|node| node.as_param1())
+                .filter(|p| p.inst == ALLOC);
+            let index = usize::from(frame.is_some());
+            let count = params.len();
+            let matches = count <= frame.map_or(0, |p| p.para as usize)
+                && arr.subs.get(index).is_some_and(|node| match count {
+                    0 => Self::matches_leaf(node, POP),
+                    _ => self.matches_param_prelude(node, count as u8),
+                });
+            if !matches {
+                self.opt.set_print_error(
+                    "function parameter prelude does not match supplied signature",
+                );
+                return (0, None);
             }
+            for slot in 0..count {
+                self.opt.mark_slot_put(slot as u8);
+            }
+            return (index + 1, None);
         }
+        let alloc_index = arr
+            .subs
+            .iter()
+            .take(2)
+            .position(|item| item.bytecode() == ALLOC as u8);
 
         if self.opt.trim_param_unpack {
             let param_idx = match alloc_index {
                 Some(ai) => ai + 1,
-                None => first_real_idx,
+                None => 0,
             };
             if let Some(line) = self.build_param_line(arr, param_idx) {
                 if let Some(names) = self.infer_param_names(arr, param_idx) {
@@ -90,7 +108,7 @@ impl<'a> DecompilationHelper<'a> {
             return (ai + 1, None);
         }
 
-        (first_real_idx, None)
+        (0, None)
     }
 
     /// A first PUT prints a declaration, and a recovered parameter prelude
@@ -100,18 +118,31 @@ impl<'a> DecompilationHelper<'a> {
         arr: &'n IRNodeArray<X>,
         start: usize,
     ) -> Option<SparseFrame<'n>> {
-        fn collect<X: PrintExtension>(node: &IR<X>, slots: &mut [bool; 256]) -> bool {
-            if X::REBUILDS_LOCALS && node.as_ext().is_some() {
-                return true;
+        fn collect<X: PrintExtension>(node: &IR<X>, slots: &mut [bool; 256], nested: bool) -> bool {
+            let mut pin = false;
+            if let Some(ext) = node.as_ext() {
+                let (temps, inputs) = ext.frame_inputs();
+                for slot in temps {
+                    slots[slot as usize] = true;
+                }
+                for child in inputs {
+                    pin |= collect(child, slots, true);
+                }
+                return pin;
             }
+            // An initializer is printed before its target. A nested declaration
+            // may release its slot before the enclosing PUT or a later sibling.
+            node.for_each_child(|child| pin |= collect(child, slots, true));
             if let Some(put) = node.as_param1_single()
                 && put.inst == Bytecode::PUT
             {
-                slots[put.para as usize] = true;
+                let index = put.para as usize;
+                if !slots[index] {
+                    pin |= nested || slots[..index].contains(&false);
+                    slots[index] = true;
+                }
             }
-            let mut has_source_locals = false;
-            node.for_each_child(|child| has_source_locals |= collect(child, slots));
-            has_source_locals
+            pin
         }
 
         let alloc = arr.subs[..start]
@@ -120,17 +151,20 @@ impl<'a> DecompilationHelper<'a> {
             .find(|param| param.inst == Bytecode::ALLOC)?;
         let count = alloc.para;
         let mut slots = [false; 256];
-        // Merely lifting a VM tree into the compiler type does not introduce
-        // implicit locals. Only actual source expressions may rebuild them.
-        if arr.subs[start..]
-            .iter()
-            .any(|node| collect(node, &mut slots))
-        {
-            return None;
-        }
-        let mut frame = (count == 0).then_some(SparseFrame::Reserved(alloc));
         for slot in 0..count {
-            if !slots[slot as usize] && !self.opt.slot_bound(slot) {
+            slots[slot as usize] = self.opt.slot_bound(slot);
+        }
+        let mut pin = false;
+        for node in &arr.subs[start..] {
+            pin |= collect(node, &mut slots, false);
+        }
+        let mut frame = if count == 0 {
+            Some(SparseFrame::Reserved(alloc))
+        } else {
+            pin.then_some(SparseFrame::Indexed)
+        };
+        for slot in 0..count {
+            if !slots[slot as usize] {
                 frame = Some(if slot + 1 == count {
                     SparseFrame::Reserved(alloc)
                 } else {

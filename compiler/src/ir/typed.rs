@@ -3,10 +3,15 @@
 //! Keeping the original operands also lets the source printer ignore that expansion.
 use super::*;
 use crate::rt::ValueTy;
-use std::{cell::OnceCell, ops::Range, rc::Rc};
+use std::{cell::OnceCell, ops::Range};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardSite {
+    /// Only carry a static type, with no runtime conversion.
+    Binding,
+    /// An explicit local declaration supplies the initializer's type.
+    /// This pins the local even when its literal has no type of its own.
+    Local,
     Entry,
     Exit,
     Cast,
@@ -20,19 +25,24 @@ pub enum DecodeSource {
     Freeze { check_size: bool },
 }
 
-#[derive(Debug)]
-pub struct GuardPlan {
-    pub value: Box<FitIR>,
-    pub target: L1Ty,
-    pub site: GuardSite,
-    pub strength: AsDecodeStrength,
-    pub source: DecodeSource,
+#[derive(Debug, Clone)]
+pub struct Convert<X = FitExt> {
+    pub(crate) l1: L1Ty,
+    pub(crate) cache: Expansion,
+    pub(crate) value: Box<IR<X>>,
+    pub(crate) target: L1Ty,
+    pub(crate) site: GuardSite,
+    pub(crate) strength: AsDecodeStrength,
+    pub(crate) source: DecodeSource,
 }
 
-impl GuardPlan {
+impl<X> Convert<X> {
     /// Assign slots in source order even though expansion runs much later.
     #[cfg(feature = "syntax")]
-    fn temporaries(&self) -> u8 {
+    pub(crate) fn temporaries(&self) -> u8 {
+        if matches!(self.site, GuardSite::Binding | GuardSite::Local) {
+            return 0;
+        }
         let walk = |elem: &ContainerElemTy| {
             if matches!(elem, ContainerElemTy::Struct(s) if !s.is_fixed()) {
                 3
@@ -57,20 +67,6 @@ impl GuardPlan {
     }
 }
 
-#[derive(Debug)]
-pub enum TypedOp {
-    Retype(Box<FitIR>),
-    Construct {
-        schema: Rc<StructSchema>,
-        fields: Vec<Box<FitIR>>,
-        reference: bool,
-        check_size: bool,
-    },
-    Guard(GuardPlan),
-    FrameRead(FrameRead),
-    FieldWrite(FieldWrite),
-}
-
 /// Runtime validation requested for a struct conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsDecodeStrength {
@@ -88,147 +84,225 @@ pub enum AsDecodeStrength {
     Full,
 }
 
-/// Bindings can share source operands. Each use needs its own expansion:
-/// RV64 keys occurrence-specific facts, such as possible nil, by node address.
-#[derive(Debug)]
-pub struct TypedOperand {
-    operation: Rc<TypedOp>,
-    temps: Range<u8>,
+/// Scratch slots are reserved in source order. Each occurrence has its
+/// own lazy expansion because RV64 tracks facts by node address.
+#[derive(Debug, Default)]
+pub(crate) struct Expansion {
+    pub(super) temps: Range<u8>,
     lowered: OnceCell<Box<FitIR>>,
 }
-
-impl Clone for TypedOperand {
+impl Clone for Expansion {
     fn clone(&self) -> Self {
-        Self {
-            operation: self.operation.clone(),
-            temps: self.temps.clone(),
-            lowered: OnceCell::new(),
-        }
+        Self::new(self.temps.clone())
     }
 }
-
-impl TypedOperand {
-    pub(crate) fn new(operation: TypedOp, temps: Range<u8>) -> Self {
+impl Expansion {
+    pub(crate) fn new(temps: Range<u8>) -> Self {
         Self {
-            operation: Rc::new(operation),
             temps,
             lowered: OnceCell::new(),
         }
     }
+}
 
-    pub fn operation(&self) -> &TypedOp {
-        &self.operation
+#[derive(Debug, Clone)]
+pub struct Construct<X = FitExt> {
+    pub(crate) l1: L1Ty,
+    pub(crate) fields: Vec<Box<IR<X>>>,
+    pub(crate) check_size: bool,
+    pub(crate) cache: Expansion,
+}
+impl<X> Construct<X> {
+    pub fn l1(&self) -> &L1Ty {
+        &self.l1
     }
-
-    pub(super) fn opcode(&self) -> u8 {
-        use Bytecode::*;
-        match self.operation() {
-            TypedOp::Retype(n) => n.bytecode(),
-            TypedOp::Construct {
-                schema,
-                reference: false,
-                fields,
-                ..
-            } if schema.is_fixed() && fields.len() == 1 => CBYTES as u8,
-            TypedOp::Guard(plan) if plan.strength == AsDecodeStrength::Retype => {
-                if matches!(plan.source, DecodeSource::Freeze { .. }) {
-                    if matches!(&plan.target, L1Ty::Struct(s) if s.is_fixed()) {
-                        ITEMCAT as u8
-                    } else {
-                        IRLIST as u8
-                    }
-                } else {
-                    plan.value.bytecode()
-                }
-            }
-            _ => IRLIST as u8,
+    pub fn fields(&self) -> &[Box<IR<X>>] {
+        &self.fields
+    }
+    pub fn check_size(&self) -> bool {
+        self.check_size
+    }
+    #[cfg(feature = "syntax")]
+    pub(crate) fn new(l1: L1Ty, fields: Vec<Box<IR<X>>>, check_size: bool) -> Self {
+        Self {
+            l1,
+            fields,
+            check_size,
+            cache: Expansion::default(),
+        }
+    }
+    pub fn schema(&self) -> (&StructSchema, bool) {
+        match &self.l1 {
+            L1Ty::Struct(s) => (s, false),
+            L1Ty::RefStruct(s) => (s, true),
+            _ => unreachable!("construction requires a struct"),
         }
     }
 }
 
-impl std::ops::Deref for TypedOperand {
-    type Target = FitIR;
-    fn deref(&self) -> &FitIR {
-        self.lowered.get_or_init(|| {
-            let mut emit = Expand {
-                slots: self.temps.clone(),
-            };
-            let tree = match self.operation() {
-                TypedOp::Construct {
-                    schema,
-                    fields,
-                    reference,
-                    check_size,
-                } => construct(schema, fields, *reference, *check_size),
-                TypedOp::Guard(plan) => emit.guard(plan),
-                TypedOp::FrameRead(read) => emit.frame_read(read),
-                TypedOp::FieldWrite(write) => emit.field_write(write),
-                TypedOp::Retype(n) => n.clone(),
-            };
-            debug_assert!(emit.slots.is_empty());
-            tree
-        })
+impl<X> Convert<X> {
+    pub fn value(&self) -> &IR<X> {
+        &self.value
+    }
+    pub fn l1(&self) -> &L1Ty {
+        &self.l1
+    }
+    pub fn target(&self) -> &L1Ty {
+        &self.target
+    }
+    pub fn site(&self) -> GuardSite {
+        self.site
+    }
+    pub fn strength(&self) -> AsDecodeStrength {
+        self.strength
+    }
+    pub fn source(&self) -> DecodeSource {
+        self.source
+    }
+
+    /// An explicit cast that changes static type only.
+    #[cfg(feature = "syntax")]
+    pub(crate) fn retype(value: Box<IR<X>>, l1: L1Ty) -> Self {
+        Self {
+            site: GuardSite::Cast,
+            ..Self::new(value, l1)
+        }
+    }
+
+    #[cfg(feature = "syntax")]
+    pub(crate) fn local(value: Box<IR<X>>, l1: L1Ty) -> Self {
+        Self {
+            site: GuardSite::Local,
+            ..Self::new(value, l1)
+        }
+    }
+
+    /// An implicit binding, e.g. a typed call result.
+    pub fn new(value: Box<IR<X>>, l1: L1Ty) -> Self {
+        Self {
+            value,
+            target: l1.clone(),
+            l1,
+            site: GuardSite::Binding,
+            strength: AsDecodeStrength::Retype,
+            source: DecodeSource::Known,
+            cache: Expansion::default(),
+        }
     }
 }
 
-impl AsRef<FitIR> for TypedOperand {
-    fn as_ref(&self) -> &FitIR {
-        self
+/// Internal stack templates contain references to semantic inputs. The trace
+/// pass sees the original occurrence, even if a synthetic instruction is
+/// inserted before it, or if ITEMGET is split into receiver and key.
+pub(super) type Template<'a> = IR<&'a FitIR>;
+
+fn input(node: &FitIR) -> Box<Template<'_>> {
+    IR::Ext(node).boxed()
+}
+
+fn materialize(template: &Template<'_>) -> FitIR {
+    fn copy(node: &Template<'_>) -> Result<FitIR, std::convert::Infallible> {
+        node.try_map_children(copy, |input| Ok((**input).clone()))
+    }
+    let Ok(tree) = copy(template);
+    tree
+}
+
+impl FitExt {
+    pub(super) fn cache(&self) -> Option<&Expansion> {
+        match self {
+            Self::Construct(c) => Some(&c.cache),
+            Self::Convert(c) => Some(&c.cache),
+            Self::FieldRead(r) => Some(&r.cache),
+            Self::FieldWrite(w) => Some(&w.cache),
+            Self::FieldUpdate(u) => Some(&u.cache),
+            Self::ItemUpdate(_) | Self::LocalUpdate(_) => None,
+        }
+    }
+
+    pub(super) fn template(&self) -> Option<Box<Template<'_>>> {
+        let mut emit = Expand {
+            slots: self.cache()?.temps.clone(),
+        };
+        let tree = match self {
+            Self::Construct(c) => {
+                let (schema, reference) = c.schema();
+                construct(schema, &c.fields, reference, c.check_size)
+            }
+            Self::Convert(c) => emit.guard(c),
+            Self::FieldRead(r) => emit.field_read(&r.field),
+            Self::FieldWrite(w) => emit.field_write(w),
+            Self::FieldUpdate(u) => emit.field_update(u),
+            Self::ItemUpdate(_) | Self::LocalUpdate(_) => return None,
+        };
+        debug_assert!(emit.slots.is_empty());
+        Some(tree)
+    }
+
+    /// Shared lazy backend view. Semantic visitors use children() instead.
+    pub fn expanded(&self) -> Option<&FitIR> {
+        if let Self::Convert(c) = self
+            && matches!(c.site, GuardSite::Binding | GuardSite::Local)
+        {
+            return Some(&c.value);
+        }
+        let cache = self.cache()?;
+        Some(
+            cache
+                .lowered
+                .get_or_init(|| materialize(&self.template().expect("typed operation")).boxed()),
+        )
     }
 }
 
-fn sequence(subs: Vec<Box<FitIR>>) -> Box<FitIR> {
-    IRNodeArray {
-        inst: Bytecode::IRLIST,
-        subs,
-    }
-    .boxed()
+fn sequence(inst: Bytecode, subs: Vec<Box<Template<'_>>>) -> Box<Template<'_>> {
+    wire::IRNodeArray { inst, subs }.boxed()
 }
 
-fn frame_bytes(subs: &mut Vec<Box<FitIR>>) {
+fn frame_bytes(subs: &mut Vec<Box<Template<'_>>>) {
     use Bytecode::*;
-    subs.push(push_inst(DUP));
-    subs.push(push_single(SIZE, push_empty()));
-    subs.push(push_single(CU8, push_empty()));
-    subs.push(push_inst(SWAP));
-    subs.push(push_inst(CAT));
+    subs.push(push_stack(DUP));
+    subs.push(push_stack(SIZE));
+    subs.push(push_stack(CU8));
+    subs.push(push_stack(SWAP));
+    subs.push(push_stack(CAT));
 }
 
-fn assert_size(subs: &mut Vec<Box<FitIR>>) {
+fn assert_size(subs: &mut Vec<Box<Template<'_>>>) {
     use Bytecode::*;
-    subs.push(push_inst(DUP));
-    subs.push(push_single(SIZE, push_empty()));
-    subs.push(push_num(255));
-    subs.push(stack_compare(LE));
-    subs.push(push_single_noret(AST, push_empty()));
+    subs.push(push_stack(DUP));
+    subs.push(push_stack(SIZE));
+    subs.push(wire::push_num(255));
+    subs.push(push_stack(LE));
+    subs.push(push_stack(AST));
 }
 
-fn construct(
+fn construct<'a>(
     schema: &StructSchema,
-    fields: &[Box<FitIR>],
+    fields: &'a [Box<FitIR>],
     reference: bool,
     check_size: bool,
-) -> Box<FitIR> {
+) -> Box<Template<'a>> {
     use Bytecode::*;
     if !reference && schema.is_fixed() && fields.len() == 1 {
-        return push_single(CBYTES, fields[0].clone());
+        return push_single(CBYTES, input(&fields[0]));
     }
     let mut subs = Vec::new();
     for (field, node) in schema.fields.iter().zip(fields) {
-        subs.push(node.clone());
+        subs.push(input(node));
         if !reference && field.ty == StructFieldTy::Scalar(ValueTy::Bytes) {
             frame_bytes(&mut subs);
         }
     }
-    subs.push(push_num(fields.len() as u128));
-    subs.push(push_inst(PACKLIST));
+    subs.push(wire::push_num(fields.len() as u128));
+    subs.push(wire::push_inst(PACKLIST));
     if !reference {
-        subs.push(push_inst(ITEMCAT));
+        subs.push(push_stack(ITEMCAT));
         if !schema.is_fixed() && check_size {
             assert_size(&mut subs);
         }
     }
-    sequence(subs)
+    sequence(IRLISTR, subs)
 }
 
 struct Expand {
@@ -242,10 +316,10 @@ impl Expand {
             .expect("guard scratch reserved by the parser")
     }
 
-    fn guard(&mut self, plan: &GuardPlan) -> Box<FitIR> {
+    fn guard<'a>(&mut self, plan: &'a Convert) -> Box<Template<'a>> {
         use Bytecode::*;
         let entry = plan.site == GuardSite::Entry;
-        let mut value = plan.value.clone();
+        let mut value = input(&plan.value);
         if let DecodeSource::Freeze { check_size } = plan.source {
             let L1Ty::Struct(schema) = &plan.target else {
                 unreachable!()
@@ -268,7 +342,7 @@ impl Expand {
                     }
                     self.value_steps(schema, &mut subs, plan.strength, None);
                     if entry {
-                        subs.push(push_inst_noret(POP));
+                        subs.push(wire::push_inst(POP));
                     }
                 }
             }
@@ -276,7 +350,7 @@ impl Expand {
                 subs.push(value);
                 self.reference_steps(schema, &mut subs, plan.strength);
                 if entry {
-                    subs.push(push_inst_noret(POP));
+                    subs.push(wire::push_inst(POP));
                 }
             }
             L1Ty::List(_) | L1Ty::Map(_, _) => {
@@ -284,67 +358,72 @@ impl Expand {
             }
             _ => unreachable!("only struct and container guards are planned"),
         }
-        sequence(subs)
+        sequence(if entry { IRLIST } else { IRLISTR }, subs)
     }
 
-    fn freeze(&mut self, src: Box<FitIR>, schema: &StructSchema, check_size: bool) -> Box<FitIR> {
+    fn freeze<'a>(
+        &mut self,
+        src: Box<Template<'a>>,
+        schema: &StructSchema,
+        check_size: bool,
+    ) -> Box<Template<'a>> {
         use Bytecode::*;
         if schema.is_fixed() {
             return push_single(ITEMCAT, src);
         }
         let tmp = self.temp();
-        let mut subs = vec![src, push_single_p1(PUT, tmp, push_empty())];
+        let mut subs = vec![src, push_stack_p1(PUT, tmp)];
         // The value layout groups fixed fields before variable fields.
         for variable in [false, true] {
             for (idx, field) in schema.fields.iter().enumerate() {
                 if (field.ty == StructFieldTy::Scalar(ValueTy::Bytes)) != variable {
                     continue;
                 }
-                subs.push(push_local_get(tmp, String::new()));
-                subs.push(push_num(idx as u128));
-                subs.push(push_inst(ITEMGET));
+                subs.push(wire::push_local_get(tmp, String::new()));
+                subs.push(wire::push_num(idx as u128));
+                subs.push(push_stack(ITEMGET));
                 if variable {
                     frame_bytes(&mut subs);
                 }
             }
         }
         if schema.fields.len() > 1 {
-            subs.push(push_num(schema.fields.len() as u128));
-            subs.push(push_inst(PACKLIST));
-            subs.push(push_inst(ITEMCAT));
+            subs.push(wire::push_num(schema.fields.len() as u128));
+            subs.push(wire::push_inst(PACKLIST));
+            subs.push(push_stack(ITEMCAT));
         }
         if check_size {
             assert_size(&mut subs);
         }
-        sequence(subs)
+        sequence(IRLISTR, subs)
     }
 
     fn reference_steps(
         &mut self,
         schema: &StructSchema,
-        subs: &mut Vec<Box<FitIR>>,
+        subs: &mut Vec<Box<Template<'_>>>,
         strength: AsDecodeStrength,
     ) {
         use Bytecode::*;
-        subs.push(push_inst(DUP));
-        subs.push(push_single(TLIST, push_empty()));
-        subs.push(push_single_noret(AST, push_empty()));
-        subs.push(push_inst(DUP));
-        subs.push(push_single(LENGTH, push_empty()));
-        subs.push(push_num(schema.fields.len() as u128));
-        subs.push(stack_compare(EQ));
-        subs.push(push_single_noret(AST, push_empty()));
+        subs.push(push_stack(DUP));
+        subs.push(push_stack(TLIST));
+        subs.push(push_stack(AST));
+        subs.push(push_stack(DUP));
+        subs.push(push_stack(LENGTH));
+        subs.push(wire::push_num(schema.fields.len() as u128));
+        subs.push(push_stack(EQ));
+        subs.push(push_stack(AST));
         if strength != AsDecodeStrength::Full {
             return;
         }
         for (idx, f) in schema.fields.iter().enumerate() {
-            subs.push(push_inst(DUP));
-            subs.push(push_num(idx as u128));
-            subs.push(push_inst(ITEMGET));
+            subs.push(push_stack(DUP));
+            subs.push(wire::push_num(idx as u128));
+            subs.push(push_stack(ITEMGET));
             match &f.ty {
                 StructFieldTy::Scalar(vt) => {
-                    subs.push(push_single_p1_hr(true, TIS, *vt as u8, push_empty()));
-                    subs.push(push_single_noret(AST, push_empty()));
+                    subs.push(push_stack_p1(TIS, *vt as u8));
+                    subs.push(push_stack(AST));
                 }
                 StructFieldTy::Nested(_) => {
                     assert_bytes(subs);
@@ -352,27 +431,27 @@ impl Expand {
                         debug_assert!(nested.schema.is_fixed());
                         self.value_steps(&nested.schema, subs, AsDecodeStrength::Full, None);
                     }
-                    subs.push(push_inst_noret(POP));
+                    subs.push(wire::push_inst(POP));
                 }
             }
         }
     }
 
-    fn value_steps(
+    fn value_steps<'a>(
         &mut self,
         schema: &StructSchema,
-        subs: &mut Vec<Box<FitIR>>,
+        subs: &mut Vec<Box<Template<'a>>>,
         strength: AsDecodeStrength,
-        entry: Option<&FitIR>,
+        entry: Option<&Template<'a>>,
     ) {
         use Bytecode::*;
         let leaves = match &schema.layout {
             StructLayout::Fixed { size, leaves } => {
-                subs.push(push_inst(DUP));
-                subs.push(push_single(SIZE, push_empty()));
-                subs.push(push_num(*size as u128));
-                subs.push(stack_compare(EQ));
-                subs.push(push_single_noret(AST, push_empty()));
+                subs.push(push_stack(DUP));
+                subs.push(push_stack(SIZE));
+                subs.push(wire::push_num(*size as u128));
+                subs.push(push_stack(EQ));
+                subs.push(push_stack(AST));
                 leaves
             }
             StructLayout::Varlen { head, leaves, vars } => {
@@ -399,9 +478,9 @@ impl Expand {
                     source.clone().boxed()
                 } else {
                     let buf = self.temp();
-                    subs.push(push_inst(DUP));
-                    subs.push(push_single_p1(PUT, buf, push_empty()));
-                    push_local_get(buf, String::new())
+                    subs.push(push_stack(DUP));
+                    subs.push(push_stack_p1(PUT, buf));
+                    wire::push_local_get(buf, String::new())
                 };
                 let cur = self.temp();
                 let flen = self.temp();
@@ -411,10 +490,10 @@ impl Expand {
                 // emitted; head > 0 keeps the semantic check.
                 if head > 0 {
                     subs.push(get.clone());
-                    subs.push(push_single(SIZE, push_empty()));
-                    subs.push(push_num(head));
-                    subs.push(stack_compare(GE));
-                    subs.push(push_single_noret(AST, push_empty()));
+                    subs.push(push_stack(SIZE));
+                    subs.push(wire::push_num(head));
+                    subs.push(push_stack(GE));
+                    subs.push(push_stack(AST));
                 }
                 // Total length <= 255 (C1/D2-a, plan §8.4): at the
                 // decode side this check is semantically required — it
@@ -422,49 +501,49 @@ impl Expand {
                 // invariant (MIN criterion ②, not a redundancy) — and it is
                 // load-bearing for the U8 walk arithmetic below.
                 subs.push(get.clone());
-                subs.push(push_single(SIZE, push_empty()));
-                subs.push(push_num(255));
-                subs.push(stack_compare(LE));
-                subs.push(push_single_noret(AST, push_empty()));
+                subs.push(push_stack(SIZE));
+                subs.push(wire::push_num(255));
+                subs.push(push_stack(LE));
+                subs.push(push_stack(AST));
                 // Single U8 cursor domain.
-                subs.push(push_num(head));
-                subs.push(push_single_p1(PUT, cur, push_empty()));
+                subs.push(wire::push_num(head));
+                subs.push(push_stack_p1(PUT, cur));
                 for _v in vars {
                     // len8 readable: cur < SIZE (no `+1` in the U8 domain).
-                    subs.push(push_local_get(cur, String::new()));
+                    subs.push(wire::push_local_get(cur, String::new()));
                     subs.push(get.clone());
-                    subs.push(push_single(SIZE, push_empty()));
-                    subs.push(stack_compare(LT));
-                    subs.push(push_single_noret(AST, push_empty()));
+                    subs.push(push_stack(SIZE));
+                    subs.push(push_stack(LT));
+                    subs.push(push_stack(AST));
                     // Read the length byte (cur < SIZE just asserted).
                     subs.push(get.clone());
-                    subs.push(push_local_get(cur, String::new()));
-                    subs.push(push_inst(BYTE));
-                    subs.push(push_single_p1(PUT, flen, push_empty()));
+                    subs.push(wire::push_local_get(cur, String::new()));
+                    subs.push(push_stack(BYTE));
+                    subs.push(push_stack_p1(PUT, flen));
                     // Data fits: len < SIZE - cur (strict; the subtraction
                     // cannot underflow because the walk keeps cur <= SIZE).
-                    subs.push(push_local_get(flen, String::new()));
+                    subs.push(wire::push_local_get(flen, String::new()));
                     subs.push(get.clone());
-                    subs.push(push_single(SIZE, push_empty()));
-                    subs.push(push_local_get(cur, String::new()));
-                    subs.push(push_inst(SUB));
-                    subs.push(stack_compare(LT));
-                    subs.push(push_single_noret(AST, push_empty()));
+                    subs.push(push_stack(SIZE));
+                    subs.push(wire::push_local_get(cur, String::new()));
+                    subs.push(push_stack(SUB));
+                    subs.push(push_stack(LT));
+                    subs.push(push_stack(AST));
                     // Advance: cur += 1 + len (safe: the fit assert above
                     // proved cur + 1 + len <= SIZE <= 255).
-                    subs.push(push_local_get(cur, String::new()));
-                    subs.push(push_num(1));
-                    subs.push(push_inst(ADD));
-                    subs.push(push_local_get(flen, String::new()));
-                    subs.push(push_inst(ADD));
-                    subs.push(push_single_p1(PUT, cur, push_empty()));
+                    subs.push(wire::push_local_get(cur, String::new()));
+                    subs.push(wire::push_num(1));
+                    subs.push(push_stack(ADD));
+                    subs.push(wire::push_local_get(flen, String::new()));
+                    subs.push(push_stack(ADD));
+                    subs.push(push_stack_p1(PUT, cur));
                 }
                 // Strict total consumption: cur == SIZE.
                 subs.push(get.clone());
-                subs.push(push_single(SIZE, push_empty()));
-                subs.push(push_local_get(cur, String::new()));
-                subs.push(stack_compare(EQ));
-                subs.push(push_single_noret(AST, push_empty()));
+                subs.push(push_stack(SIZE));
+                subs.push(wire::push_local_get(cur, String::new()));
+                subs.push(push_stack(EQ));
+                subs.push(push_stack(AST));
 
                 leaves
             }
@@ -475,56 +554,57 @@ impl Expand {
         // Variable-length entry guards consume every intermediate value.
         // Reload their argument slot for each leaf. Fixed entries, casts,
         // exits and container walks keep the checked value on the stack.
-        let cut = |subs: &mut Vec<Box<FitIR>>, leaf: &FlatLeaf| {
-            subs.push(entry.map_or_else(|| push_inst(DUP), |n| n.clone().boxed()));
-            subs.push(push_num(leaf.offset as u128));
-            subs.push(push_num(leaf.size as u128));
-            subs.push(push_inst(CUT));
+        let cut = |subs: &mut Vec<Box<Template<'a>>>, leaf: &FlatLeaf| {
+            subs.push(entry.map_or_else(|| push_stack(DUP), |n| n.clone().boxed()));
+            subs.push(wire::push_num(leaf.offset as u128));
+            subs.push(wire::push_num(leaf.size as u128));
+            subs.push(push_stack(CUT));
         };
         // Preserve fault order, including nested fields at flattened offsets.
         for leaf in leaves.iter().filter(|l| l.ty == ValueTy::Address) {
             cut(subs, leaf);
-            subs.push(push_single_p1_hr(
-                true,
-                CTO,
-                ValueTy::Address as u8,
-                push_empty(),
-            ));
-            subs.push(push_inst_noret(POP));
+            subs.push(push_stack_p1(CTO, ValueTy::Address as u8));
+            subs.push(wire::push_inst(POP));
         }
         for leaf in leaves.iter().filter(|l| l.ty == ValueTy::Bool) {
             cut(subs, leaf);
-            subs.push(push_num(0));
-            subs.push(push_inst(BYTE));
-            subs.push(push_num(1));
-            subs.push(stack_compare(LE));
-            subs.push(push_single_noret(AST, push_empty()));
+            subs.push(wire::push_num(0));
+            subs.push(push_stack(BYTE));
+            subs.push(wire::push_num(1));
+            subs.push(push_stack(LE));
+            subs.push(push_stack(AST));
         }
     }
 
-    fn container(&mut self, src: Box<FitIR>, l1: &L1Ty, keep: bool, subs: &mut Vec<Box<FitIR>>) {
+    fn container<'a>(
+        &mut self,
+        src: Box<Template<'a>>,
+        l1: &L1Ty,
+        keep: bool,
+        subs: &mut Vec<Box<Template<'a>>>,
+    ) {
         use Bytecode::*;
         let tmp = self.temp();
         subs.push(src);
         if keep {
             // Exit side: the walked value IS the return value — keep one
             // copy on the stack under the walk's temp copy.
-            subs.push(push_inst(DUP));
+            subs.push(push_stack(DUP));
         }
-        subs.push(push_single_p1(PUT, tmp, push_empty()));
+        subs.push(push_stack_p1(PUT, tmp));
         match l1 {
             L1Ty::List(elem) => {
                 // The wire Compo could carry a map where a list was
                 // declared — assert the shape first.
-                subs.push(push_local_get(tmp, String::new()));
-                subs.push(push_single(TLIST, push_empty()));
-                subs.push(push_single_noret(AST, push_empty()));
+                subs.push(wire::push_local_get(tmp, String::new()));
+                subs.push(push_stack(TLIST));
+                subs.push(push_stack(AST));
                 self.index_walk(subs, tmp, elem, false);
             }
             L1Ty::Map(k, v) => {
-                subs.push(push_local_get(tmp, String::new()));
-                subs.push(push_single(TMAP, push_empty()));
-                subs.push(push_single_noret(AST, push_empty()));
+                subs.push(wire::push_local_get(tmp, String::new()));
+                subs.push(push_stack(TMAP));
+                subs.push(push_stack(AST));
                 // keys are declared contract too. The KEYS projection
                 // yields the map's CANONICAL KEY BYTES (Value::Bytes — the
                 // `extract_key_bytes` normalization), so the key side checks
@@ -532,14 +612,14 @@ impl Expand {
                 // `key_shape`); the value side checks the
                 // declared value TYPE over the original typed values.
                 let kl = self.temp();
-                subs.push(push_local_get(tmp, String::new()));
-                subs.push(push_single(KEYS, push_empty()));
-                subs.push(push_single_p1(PUT, kl, push_empty()));
+                subs.push(wire::push_local_get(tmp, String::new()));
+                subs.push(push_stack(KEYS));
+                subs.push(push_stack_p1(PUT, kl));
                 self.index_walk(subs, kl, k, true);
                 let vl = self.temp();
-                subs.push(push_local_get(tmp, String::new()));
-                subs.push(push_single(VALUES, push_empty()));
-                subs.push(push_single_p1(PUT, vl, push_empty()));
+                subs.push(wire::push_local_get(tmp, String::new()));
+                subs.push(push_stack(VALUES));
+                subs.push(push_stack_p1(PUT, vl));
                 self.index_walk(subs, vl, v, false);
             }
 
@@ -549,29 +629,29 @@ impl Expand {
 
     fn index_walk(
         &mut self,
-        subs: &mut Vec<Box<FitIR>>,
+        subs: &mut Vec<Box<Template<'_>>>,
         lst: u8,
         elem: &ContainerElemTy,
         keys: bool,
     ) {
         use Bytecode::*;
-        let get_lst = || push_local_get(lst, String::new());
+        let get_lst = || wire::push_local_get(lst, String::new());
         let i = self.temp();
-        subs.push(push_num(0));
-        subs.push(push_single_p1(PUT, i, push_empty()));
-        let mut cond: Vec<Box<FitIR>> = Vec::new();
-        cond.push(push_local_get(i, String::new()));
-        cond.push(get_lst());
-        cond.push(push_single(LENGTH, push_empty()));
-        cond.push(stack_compare(LT));
+        subs.push(wire::push_num(0));
+        subs.push(push_stack_p1(PUT, i));
+        let cond = push_double_box(
+            LT,
+            wire::push_local_get(i, String::new()),
+            push_single(LENGTH, get_lst()),
+        );
         // The loop body is an IRBLOCK of TWO grouped statements (the block
         // pops each child's trailing value, so every child must be
         // stack-neutral — grouping keeps the guard sequence and the
         // increment each one child).
-        let mut guard_stmt: Vec<Box<FitIR>> = Vec::new();
+        let mut guard_stmt: Vec<Box<Template<'_>>> = Vec::new();
         guard_stmt.push(get_lst());
-        guard_stmt.push(push_local_get(i, String::new()));
-        guard_stmt.push(push_inst(ITEMGET));
+        guard_stmt.push(wire::push_local_get(i, String::new()));
+        guard_stmt.push(push_stack(ITEMGET));
 
         if keys {
             self.key_shape(&mut guard_stmt, elem);
@@ -579,16 +659,17 @@ impl Expand {
             self.element(&mut guard_stmt, elem);
         }
         // i += 1 (after the guard passed; the loop re-asserts the bound).
-        let mut step_stmt: Vec<Box<FitIR>> = Vec::new();
-        step_stmt.push(push_local_get(i, String::new()));
-        step_stmt.push(push_num(1));
-        step_stmt.push(push_inst(ADD));
-        step_stmt.push(push_single_p1(PUT, i, push_empty()));
-        let body: Vec<Box<FitIR>> = vec![sequence(guard_stmt), sequence(step_stmt)];
+        let mut step_stmt: Vec<Box<Template<'_>>> = Vec::new();
+        step_stmt.push(wire::push_local_get(i, String::new()));
+        step_stmt.push(wire::push_num(1));
+        step_stmt.push(push_stack(ADD));
+        step_stmt.push(push_stack_p1(PUT, i));
+        let body: Vec<Box<Template<'_>>> =
+            vec![sequence(IRLIST, guard_stmt), sequence(IRLIST, step_stmt)];
         subs.push(push_double_box(
             IRWHILE,
-            sequence(cond),
-            IRNodeArray {
+            cond,
+            wire::IRNodeArray {
                 inst: IRBLOCK,
                 subs: body,
             }
@@ -596,7 +677,7 @@ impl Expand {
         ));
     }
 
-    fn key_shape(&mut self, guard_stmt: &mut Vec<Box<FitIR>>, key: &ContainerElemTy) {
+    fn key_shape(&mut self, guard_stmt: &mut Vec<Box<Template<'_>>>, key: &ContainerElemTy) {
         use Bytecode::*;
         // Canonical key bytes shape checks (see the walk caller for why
         // this is not a `TIS`):
@@ -612,36 +693,31 @@ impl Expand {
         match key {
             ContainerElemTy::Scalar(ty) if ty.is_uint() => {
                 let width = u128::from(ty.uint_bits().unwrap() / 8);
-                guard_stmt.push(push_inst(DUP));
-                guard_stmt.push(push_single(SIZE, push_empty()));
-                guard_stmt.push(push_num(width));
-                guard_stmt.push(stack_compare(LE));
-                guard_stmt.push(push_single_noret(AST, push_empty()));
+                guard_stmt.push(push_stack(DUP));
+                guard_stmt.push(push_stack(SIZE));
+                guard_stmt.push(wire::push_num(width));
+                guard_stmt.push(push_stack(LE));
+                guard_stmt.push(push_stack(AST));
             }
             ContainerElemTy::Scalar(ValueTy::Address) => {
-                guard_stmt.push(push_inst(DUP));
-                guard_stmt.push(push_single(SIZE, push_empty()));
-                guard_stmt.push(push_num(21));
-                guard_stmt.push(stack_compare(EQ));
-                guard_stmt.push(push_single_noret(AST, push_empty()));
-                guard_stmt.push(push_inst(DUP));
-                guard_stmt.push(push_num(0));
-                guard_stmt.push(push_num(21));
-                guard_stmt.push(push_inst(CUT));
-                guard_stmt.push(push_single_p1_hr(
-                    true,
-                    CTO,
-                    ValueTy::Address as u8,
-                    push_empty(),
-                ));
-                guard_stmt.push(push_inst_noret(POP));
+                guard_stmt.push(push_stack(DUP));
+                guard_stmt.push(push_stack(SIZE));
+                guard_stmt.push(wire::push_num(21));
+                guard_stmt.push(push_stack(EQ));
+                guard_stmt.push(push_stack(AST));
+                guard_stmt.push(push_stack(DUP));
+                guard_stmt.push(wire::push_num(0));
+                guard_stmt.push(wire::push_num(21));
+                guard_stmt.push(push_stack(CUT));
+                guard_stmt.push(push_stack_p1(CTO, ValueTy::Address as u8));
+                guard_stmt.push(wire::push_inst(POP));
             }
             ContainerElemTy::Scalar(ValueTy::Bytes) => {
-                guard_stmt.push(push_inst(DUP));
-                guard_stmt.push(push_single(SIZE, push_empty()));
-                guard_stmt.push(push_num(0));
-                guard_stmt.push(push_inst(GT));
-                guard_stmt.push(push_single_noret(AST, push_empty()));
+                guard_stmt.push(push_stack(DUP));
+                guard_stmt.push(push_stack(SIZE));
+                guard_stmt.push(wire::push_num(0));
+                guard_stmt.push(push_stack(GT));
+                guard_stmt.push(push_stack(AST));
             }
 
             ContainerElemTy::Struct(_) => return self.element(guard_stmt, key),
@@ -652,44 +728,56 @@ impl Expand {
         }
         // The guard consumed its own DUP copies; the walked key stays on
         // the stack — drop it (walk-only).
-        guard_stmt.push(push_inst_noret(POP));
+        guard_stmt.push(wire::push_inst(POP));
     }
 
-    fn element(&mut self, subs: &mut Vec<Box<FitIR>>, elem: &ContainerElemTy) {
+    fn element(&mut self, subs: &mut Vec<Box<Template<'_>>>, elem: &ContainerElemTy) {
         use Bytecode::*;
         match elem {
             ContainerElemTy::Scalar(vt) => {
-                subs.push(push_single_p1_hr(true, TIS, *vt as u8, push_empty()));
-                subs.push(push_single_noret(AST, push_empty()));
+                subs.push(push_stack_p1(TIS, *vt as u8));
+                subs.push(push_stack(AST));
             }
             ContainerElemTy::Struct(schema) => {
                 assert_bytes(subs);
                 self.value_steps(schema, subs, AsDecodeStrength::Full, None);
-                subs.push(push_inst_noret(POP));
+                subs.push(wire::push_inst(POP));
             }
         }
     }
 }
 
-fn assert_bytes(subs: &mut Vec<Box<FitIR>>) {
+fn assert_bytes(subs: &mut Vec<Box<Template<'_>>>) {
     use Bytecode::*;
-    subs.push(push_inst(DUP));
-    subs.push(push_single_p1_hr(
-        true,
-        TIS,
-        ValueTy::Bytes as u8,
-        push_empty(),
-    ));
-    subs.push(push_single_noret(AST, push_empty()));
+    subs.push(push_stack(DUP));
+    subs.push(push_stack_p1(TIS, ValueTy::Bytes as u8));
+    subs.push(push_stack(AST));
 }
 
-fn stack_compare(inst: Bytecode) -> Box<FitIR> {
-    boxed(IRNodeDouble {
-        hrtv: true,
-        inst,
-        subx: push_empty(),
-        suby: push_empty(),
-    })
+/// Stack operations take their inputs from preceding items. Operations
+/// whose tree form requires children use raw bytes here instead.
+pub(crate) fn push_stack<X>(inst: Bytecode) -> Box<IR<X>> {
+    if inst.ir_form() == vmwire::rt::bytecode::IrForm::RawOnly {
+        return wire::push_inst(inst);
+    }
+    IRNodeBytecodes {
+        codes: vec![inst as u8],
+    }
+    .boxed()
+}
+
+pub(crate) fn push_stack_p1<X>(inst: Bytecode, para: u8) -> Box<IR<X>> {
+    if inst.ir_form() == vmwire::rt::bytecode::IrForm::RawOnly {
+        return IR::boxed_from(IRNodeParam1 {
+            inst,
+            para,
+            text: String::new(),
+        });
+    }
+    IRNodeBytecodes {
+        codes: vec![inst as u8, para],
+    }
+    .boxed()
 }
 
 mod fields;
@@ -706,28 +794,4 @@ pub(crate) fn cast_opcode(target_ty: ValueTy) -> Option<Bytecode> {
         ValueTy::Bytes => CBYTES,
         _ => return None,
     })
-}
-
-impl TypedOp {
-    #[cfg(feature = "syntax")]
-    pub(crate) fn temporaries(&self) -> u8 {
-        match self {
-            Self::Guard(plan) => plan.temporaries(),
-            Self::FrameRead(read) => {
-                if read.index == 0 {
-                    2
-                } else {
-                    4
-                }
-            }
-            Self::FieldWrite(write) if write.variable => {
-                if matches!(write.place, FieldPlace::Item { .. }) {
-                    7
-                } else {
-                    4
-                }
-            }
-            _ => 0,
-        }
-    }
 }
